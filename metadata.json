@@ -1,0 +1,6 @@
+{
+  "name": "TANK.IO UNLEASHED",
+  "description": "Full-featured 2D arena tank shooter with 30 evolving tank classes, custom tank editor, AI bots, bosses, offline sandbox, and real-time WebSocket multiplayer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
