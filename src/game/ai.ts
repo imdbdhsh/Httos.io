@@ -62,10 +62,11 @@ const DIFFICULTY_CONFIG: Record<
 };
 
 export const BOT_NAMES = [
-  'Vanguard', 'Apex-7', 'Cobalt', 'Kestrel', 'Bastion', 'Orion',
-  'Valiant', 'Helios', 'Atlas', 'Raptor', 'Sentinel', 'Spectre',
-  'Zephyr', 'Corsair', 'Paladin', 'Nova', 'Drifter', 'Halberd',
-  'Mantis', 'Tempest', 'Citadel', 'Mirage', 'Vector', 'Titan',
+  'Liam', 'Maya', 'Noah', 'Chloe', 'Ethan', 'Zoe',
+  'Caleb', 'Hannah', 'Lucas', 'Nora', 'Owen', 'Ruby',
+  'Dylan', 'Tessa', 'Gavin', 'Leah', 'Mason', 'Claire',
+  'Nate', 'Sienna', 'Cole', 'Aria', 'Jude', 'Kira',
+  'Sam', 'Elena', 'Blake', 'Mila', 'Ryan', 'Jade',
 ];
 
 export function classifyTankRole(cls: TankClassConfig): TankCombatRole {

@@ -22,6 +22,56 @@ export type ShapeSpawnPreset = 'standard' | 'classic_only' | 'abundant_rare' | '
 
 export type BodyShape = 'circle' | 'square' | 'triangle' | 'pentagon' | 'hexagon' | 'star';
 
+export type DecorativeShape =
+  | 'circle'
+  | 'rect'
+  | 'square'
+  | 'triangle'
+  | 'pentagon'
+  | 'hexagon'
+  | 'star'
+  | 'diamond'
+  | 'ring'
+  | 'cross';
+
+export interface DecorativePart {
+  id: string;
+  name: string;
+  groupId?: string;
+  shape: DecorativeShape;
+  offsetX: number; // px relative to tank center (facing +X)
+  offsetY: number; // px lateral offset
+  width: number; // px
+  height: number; // px
+  rotation: number; // radians
+  color?: string;
+  strokeColor?: string;
+  strokeWidth?: number;
+  opacity?: number; // 0..1
+  zIndex: number; // <0 behind body/barrels, >=0 above body
+  locked?: boolean;
+  visible?: boolean;
+}
+
+export interface TankTextDecoration {
+  id: string;
+  char: string; // single character (or short glyph)
+  color: string;
+  x: number; // offset px relative to tank center
+  y: number; // offset px relative to tank center
+  size: number; // font size px
+  rotation?: number; // radians
+  visible?: boolean;
+}
+
+export interface LayerGroup {
+  id: string;
+  name: string;
+  collapsed?: boolean;
+  visible?: boolean;
+  order: number;
+}
+
 export type BarrelShape =
   | 'rect'
   | 'trapezoid'
@@ -53,7 +103,43 @@ export type StatKey =
   | 'bulletPenetration'
   | 'bulletDamage'
   | 'reload'
-  | 'movementSpeed';
+  | 'movementSpeed'
+  | 'healingPower';
+
+export type AbilityType = 'healing_aura' | 'explosion' | 'poison' | 'homing';
+export type AbilityActivation = 'active' | 'passive' | 'on_hit' | 'on_death' | 'interval';
+
+export interface TankAbilityConfig {
+  id: string;
+  type: AbilityType;
+  enabled: boolean;
+  activation: AbilityActivation;
+  cooldown: number; // seconds
+  duration: number; // seconds
+  radius: number; // px
+  strength: number; // heal/s, explosion dmg, poison dmg/s, or homing turn rate
+  color?: string;
+}
+
+export interface HealingAuraConfig {
+  radius: number;
+  healPerSec: number;
+  shapeDamagePerSec: number;
+  color?: string;
+}
+
+export interface AreaEffect {
+  id: string;
+  kind: 'explosion' | 'heal_aura' | 'heal_pulse' | 'poison_pulse';
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  color: string;
+  alpha: number;
+  age: number;
+  lifespan: number;
+}
 
 export type BotPersonality = 'aggressive' | 'defensive' | 'passive' | 'sniper' | 'hunter' | 'balanced';
 export type BotDifficulty = 'easy' | 'normal' | 'hard' | 'expert';
@@ -113,6 +199,11 @@ export interface BarrelConfig {
   bulletTrail?: boolean;
   bulletKnockback?: number;
   bulletSpin?: number;
+  isHealing?: boolean;
+  label?: string;
+  groupId?: string;
+  locked?: boolean;
+  visible?: boolean;
 }
 
 export interface TankClassConfig {
@@ -129,12 +220,64 @@ export interface TankClassConfig {
   healthMultiplier: number;
   regenMultiplier: number;
   bodyDamageMultiplier: number;
+  reloadMultiplier?: number;
+  bulletDamageMultiplier?: number;
+  bulletSpeedMultiplier?: number;
+  bulletPenetrationMultiplier?: number;
+  bulletSizeMultiplier?: number;
+  droneCountBonus?: number;
+  droneSpeedMultiplier?: number;
+  healingPowerMultiplier?: number;
   fovMultiplier: number;
   stealthFactor: number; // 0 = visible, 1 = full stealth when stationary
   color?: string;
   barrels: BarrelConfig[];
+  isHealer?: boolean;
+  auraConfig?: HealingAuraConfig;
+  abilities?: TankAbilityConfig[];
   isCustom?: boolean;
+  isStarter?: boolean;
+  replacesStockId?: string;
+  packId?: string;
+  bodyLabel?: string;
+  bodyLocked?: boolean;
+  bodyVisible?: boolean;
+  decorativeParts?: DecorativePart[];
+  textDecorations?: TankTextDecoration[];
+  enabledUpgrades?: StatKey[];
+  statCapOverride?: number;
+  statCaps?: Partial<Record<StatKey, number>>;
+  layerGroups?: LayerGroup[];
   createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface TankPack {
+  id: string;
+  name: string;
+  description: string;
+  version: number;
+  tanks: TankClassConfig[];
+  starterTankIds: string[];
+  createdAt: number;
+  updatedAt: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface TankPackExportPayload {
+  format: 'httos-io-pack';
+  version: number;
+  exportedAt: number;
+  pack: TankPack;
+}
+
+export interface LevelLimitState {
+  configuredLevelLimit: number;
+  effectiveLevelLimit: number;
+  autoExpanded: boolean;
+  highestRequiredCustomLevel: number;
+  capEnabled?: boolean;
+  instantMax?: boolean;
 }
 
 export type TankStats = Record<StatKey, number>;
@@ -187,6 +330,19 @@ export interface TankEntity {
   moveY: number;
   lastDamagedById?: string;
   lastDamagedByName?: string;
+  lastDamagedByType?: 'bot' | 'player' | 'boss' | 'hazard';
+  startingTreeRootId?: string;
+  isAdmin?: boolean;
+  abilityCooldowns?: Record<string, number>;
+  abilityIntervalTimers?: Record<string, number>;
+  poisonTimer?: number;
+  poisonDps?: number;
+  poisonSourceId?: string;
+  poisonSourceName?: string;
+  healFlash?: number;
+  recentHeals?: Array<{ sourceId: string; amount: number; time: number }>;
+  activeAuraRadius?: number;
+  activeAuraColor?: string;
   spawnTime: number;
   kbVx?: number;
   kbVy?: number;
@@ -226,6 +382,14 @@ export interface ProjectileEntity {
   color?: string;
   trail?: boolean;
   spin?: number;
+  isHealing?: boolean;
+  healAmount?: number;
+  poisonDps?: number;
+  poisonDuration?: number;
+  homingRadius?: number;
+  homingTurnRate?: number;
+  explodeRadius?: number;
+  explodeDamage?: number;
   hitTargets?: Map<string, number>;
   targetX?: number;
   targetY?: number;
@@ -253,6 +417,10 @@ export interface ShapeEntity {
   color: string;
   sides: number;
   hitFlash: number;
+  poisonTimer?: number;
+  poisonDps?: number;
+  poisonSourceId?: string;
+  poisonSourceName?: string;
   mass?: number;
   actionTimer?: number;
   prevX?: number;
@@ -281,6 +449,10 @@ export interface BossEntity {
   telegraphTimer: number;
   telegraphType: string;
   hitFlash: number;
+  poisonTimer?: number;
+  poisonDps?: number;
+  poisonSourceId?: string;
+  poisonSourceName?: string;
   turretAngles: number[];
   prevX?: number;
   prevY?: number;
@@ -294,6 +466,15 @@ export interface ObstacleEntity {
   radius: number;
   sides: number;
   color: string;
+}
+
+export interface TeamZone {
+  teamId: string;
+  teamColor: TeamColorId;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface Particle {
@@ -341,7 +522,7 @@ export interface GraphicsSettings {
   screenShake: boolean;
   glow: boolean;
   transparency: boolean;
-  fpsLimit: 0 | 30 | 60 | 120;
+  fpsLimit: 0 | 30 | 45 | 60 | 90 | 120 | 144;
   showFps: boolean;
   showPing: boolean;
   reduceBackground: boolean;
@@ -349,6 +530,10 @@ export interface GraphicsSettings {
   simplifiedProjectiles: boolean;
   reducedEffects: boolean;
   lowMemoryMode: boolean;
+  lowDetailMode?: boolean;
+  customResolutionEnabled?: boolean;
+  customResolutionWidth?: number;
+  customResolutionHeight?: number;
 }
 
 export interface ControlSettings {
@@ -380,6 +565,7 @@ export interface UiPreferences {
   showMinimap: boolean;
   showLeaderboard: boolean;
   showKillFeed: boolean;
+  showTeammateNames?: boolean;
   colorblindPattern: ColorblindPattern;
   mapTheme: MapTheme;
   shapePreset: ShapeSpawnPreset;
@@ -405,6 +591,12 @@ export interface PlayerSaveData {
   selectedMode: GameMode;
   sandboxBotCount: number;
   customTanks: TankClassConfig[];
+  packs: TankPack[];
+  activePackId: string | null;
+  loadedPackIds: string[];
+  sandboxConfiguredLevelLimit?: number;
+  sandboxLevelCapEnabled?: boolean;
+  sandboxInstantMax?: boolean;
   graphics: GraphicsSettings;
   controls: ControlSettings;
   audio: AudioSettings;
@@ -416,6 +608,8 @@ export interface PlayerSaveData {
     gamesPlayed: number;
   };
   matchHistory: MatchRecord[];
+  lastMatchXp?: number;
+  lastMatchLevel?: number;
 }
 
 export interface ArenaConfig {
@@ -431,10 +625,22 @@ export interface ArenaConfig {
   bossEnabled: boolean;
   friendlyFire: boolean;
   allowCustomTanks: boolean;
+  allowAdminMode?: boolean;
+  noCheats?: boolean;
   teamColors: TeamColorId[];
   obstaclesEnabled: boolean;
   mapTheme: MapTheme;
   levelCap: number;
+  configuredLevelLimit?: number;
+  effectiveLevelLimit?: number;
+  autoExpandedLevelLimit?: boolean;
+  highestRequiredCustomLevel?: number;
+  levelCapEnabled?: boolean;
+  instantMaxLevel?: boolean;
+  activePackId?: string | null;
+  activePackName?: string | null;
+  customTankCount?: number;
+  hasCustomTanks?: boolean;
 }
 
 export interface LobbySettings {
@@ -452,7 +658,18 @@ export interface LobbySettings {
   bossSpawn: boolean;
   friendlyFire: boolean;
   allowCustomTanks: boolean;
+  allowAdminMode?: boolean;
+  noCheats?: boolean;
   maxLevel: number;
+  configuredLevelLimit?: number;
+  effectiveLevelLimit?: number;
+  autoExpandedLevelLimit?: boolean;
+  highestRequiredCustomLevel?: number;
+  levelCapEnabled?: boolean;
+  instantMaxLevel?: boolean;
+  activePackId?: string | null;
+  activePackName?: string | null;
+  activePackTanks?: TankClassConfig[];
   teamBalancing: boolean;
   isPublic: boolean;
   region: string;
@@ -470,10 +687,17 @@ export interface ServerListing {
   region: string;
   hasPassword: boolean;
   allowCustomTanks: boolean;
+  noCheats?: boolean;
   bossSpawn: boolean;
   status: 'waiting' | 'playing';
   ownerName: string;
   isOfficial?: boolean;
+  hasCustomTanks: boolean;
+  activePackId?: string | null;
+  activePackName?: string | null;
+  customTankCount: number;
+  configuredLevelLimit?: number;
+  effectiveLevelLimit?: number;
 }
 
 export interface LobbyPlayerInfo {
@@ -482,6 +706,7 @@ export interface LobbyPlayerInfo {
   teamColor: TeamColorId;
   tankId: string;
   isOwner: boolean;
+  isAdmin?: boolean;
   ready: boolean;
   ping: number;
 }

@@ -1,4 +1,13 @@
-import type { BarrelConfig, BodyShape, TankClassConfig } from '../types/game.ts';
+import type {
+  BarrelConfig,
+  BodyShape,
+  DecorativePart,
+  DecorativeShape,
+  LayerGroup,
+  StatKey,
+  TankClassConfig,
+  TankTextDecoration,
+} from '../types/game.ts';
 
 function b(
   id: string,
@@ -1088,9 +1097,380 @@ export const TANK_CLASSES: Record<string, TankClassConfig> = {
       }),
     ],
   },
+
+  // --- TEAM HEALER PROGRESSION TREE ---
+  medic: {
+    id: 'medic',
+    name: 'Medic',
+    description:
+      'A basic support tank that fires green healing bullets to restore friendly teammates. Its projectiles can also deal very small amounts of damage to enemies and shapes.',
+    tier: 1,
+    unlockLevel: 1,
+    parentIds: [],
+    upgradesTo: ['field_surgeon', 'vitalizer'],
+    bodyShape: 'circle',
+    bodySize: 23,
+    speedMultiplier: 1.0,
+    healthMultiplier: 1.02,
+    regenMultiplier: 1.15,
+    bodyDamageMultiplier: 0.9,
+    healingPowerMultiplier: 1.0,
+    fovMultiplier: 1.08,
+    stealthFactor: 0,
+    color: '#22c55e',
+    isHealer: true,
+    barrels: [
+      b('m1', {
+        length: 44,
+        width: 19,
+        shape: 'rounded',
+        color: '#86efac',
+        damageMultiplier: 0.42,
+        reloadTime: 0.46,
+        bulletSpeed: 540,
+        bulletSize: 10,
+        bulletLifespan: 2.3,
+        penetration: 10,
+        recoil: 18,
+        spread: 0.03,
+        bulletColor: '#22c55e',
+        isHealing: true,
+      }),
+    ],
+  },
+  field_surgeon: {
+    id: 'field_surgeon',
+    name: 'Field Surgeon',
+    description:
+      'An upgraded support tank equipped with two barrels, allowing it to fire two healing bullets simultaneously with improved healing power.',
+    tier: 2,
+    unlockLevel: 15,
+    parentIds: ['medic'],
+    upgradesTo: ['combat_medic'],
+    bodyShape: 'circle',
+    bodySize: 24,
+    speedMultiplier: 0.98,
+    healthMultiplier: 1.08,
+    regenMultiplier: 1.2,
+    bodyDamageMultiplier: 0.9,
+    healingPowerMultiplier: 1.32,
+    fovMultiplier: 1.12,
+    stealthFactor: 0,
+    color: '#16a34a',
+    isHealer: true,
+    barrels: [
+      b('fs1', {
+        offsetY: -10,
+        length: 46,
+        width: 16,
+        shape: 'rounded',
+        color: '#86efac',
+        delay: 0,
+        damageMultiplier: 0.46,
+        reloadTime: 0.48,
+        bulletSpeed: 570,
+        bulletSize: 9.5,
+        bulletLifespan: 2.3,
+        penetration: 11,
+        recoil: 16,
+        spread: 0.025,
+        bulletColor: '#22c55e',
+        isHealing: true,
+      }),
+      b('fs2', {
+        offsetY: 10,
+        length: 46,
+        width: 16,
+        shape: 'rounded',
+        color: '#86efac',
+        delay: 0,
+        damageMultiplier: 0.46,
+        reloadTime: 0.48,
+        bulletSpeed: 570,
+        bulletSize: 9.5,
+        bulletLifespan: 2.3,
+        penetration: 11,
+        recoil: 16,
+        spread: 0.025,
+        bulletColor: '#22c55e',
+        isHealing: true,
+      }),
+    ],
+  },
+  combat_medic: {
+    id: 'combat_medic',
+    name: 'Combat Medic',
+    description:
+      'The ultimate evolution of the Field Surgeon. Its enhanced dual barrels now fire twice per attack, dramatically improving its healing output and offensive capabilities.',
+    tier: 3,
+    unlockLevel: 30,
+    parentIds: ['field_surgeon'],
+    upgradesTo: [],
+    bodyShape: 'hexagon',
+    bodySize: 25,
+    speedMultiplier: 1.02,
+    healthMultiplier: 1.18,
+    regenMultiplier: 1.28,
+    bodyDamageMultiplier: 0.95,
+    healingPowerMultiplier: 1.68,
+    fovMultiplier: 1.18,
+    stealthFactor: 0,
+    color: '#15803d',
+    isHealer: true,
+    barrels: [
+      b('cm1', {
+        offsetY: -11,
+        length: 50,
+        width: 17,
+        shape: 'twin_rail',
+        color: '#86efac',
+        delay: 0,
+        burstCount: 2,
+        damageMultiplier: 0.62,
+        reloadTime: 0.52,
+        bulletSpeed: 620,
+        bulletSize: 10,
+        bulletLifespan: 2.5,
+        penetration: 14,
+        recoil: 18,
+        spread: 0.03,
+        bulletColor: '#22c55e',
+        isHealing: true,
+      }),
+      b('cm2', {
+        offsetY: 11,
+        length: 50,
+        width: 17,
+        shape: 'twin_rail',
+        color: '#86efac',
+        delay: 0,
+        burstCount: 2,
+        damageMultiplier: 0.62,
+        reloadTime: 0.52,
+        bulletSpeed: 620,
+        bulletSize: 10,
+        bulletLifespan: 2.5,
+        penetration: 14,
+        recoil: 18,
+        spread: 0.03,
+        bulletColor: '#22c55e',
+        isHealing: true,
+      }),
+    ],
+  },
+  vitalizer: {
+    id: 'vitalizer',
+    name: 'Vitalizer',
+    description:
+      'A specialized support tank that generates a green healing field around itself, continuously restoring nearby teammates while damaging nearby shapes.',
+    tier: 2,
+    unlockLevel: 15,
+    parentIds: ['medic'],
+    upgradesTo: ['lifeweaver'],
+    bodyShape: 'pentagon',
+    bodySize: 25,
+    speedMultiplier: 0.98,
+    healthMultiplier: 1.14,
+    regenMultiplier: 1.25,
+    bodyDamageMultiplier: 0.95,
+    healingPowerMultiplier: 1.35,
+    fovMultiplier: 1.16,
+    stealthFactor: 0,
+    color: '#10b981',
+    isHealer: true,
+    auraConfig: {
+      radius: 175,
+      healPerSec: 12,
+      shapeDamagePerSec: 16,
+      color: '#22c55e',
+    },
+    barrels: [
+      b('v1', {
+        length: 36,
+        width: 17,
+        shape: 'flared',
+        color: '#6ee7b7',
+        damageMultiplier: 0.35,
+        reloadTime: 0.56,
+        bulletSpeed: 490,
+        bulletSize: 9,
+        bulletLifespan: 1.9,
+        penetration: 8,
+        recoil: 12,
+        bulletColor: '#22c55e',
+        isHealing: true,
+      }),
+    ],
+  },
+  lifeweaver: {
+    id: 'lifeweaver',
+    name: 'Lifeweaver',
+    description:
+      'The ultimate aura-based healer. Generates a significantly larger and stronger healing field, restoring teammates while damaging nearby shapes.',
+    tier: 3,
+    unlockLevel: 30,
+    parentIds: ['vitalizer'],
+    upgradesTo: [],
+    bodyShape: 'star',
+    bodySize: 27,
+    speedMultiplier: 1.0,
+    healthMultiplier: 1.28,
+    regenMultiplier: 1.38,
+    bodyDamageMultiplier: 1.0,
+    healingPowerMultiplier: 2.05,
+    fovMultiplier: 1.26,
+    stealthFactor: 0,
+    color: '#059669',
+    isHealer: true,
+    auraConfig: {
+      radius: 280,
+      healPerSec: 22,
+      shapeDamagePerSec: 34,
+      color: '#22c55e',
+    },
+    barrels: [
+      b('lw1', {
+        angleOffset: 0,
+        length: 38,
+        width: 18,
+        shape: 'flared',
+        color: '#6ee7b7',
+        damageMultiplier: 0.38,
+        reloadTime: 0.52,
+        bulletSpeed: 520,
+        bulletSize: 10,
+        bulletLifespan: 2.1,
+        penetration: 10,
+        recoil: 10,
+        bulletColor: '#22c55e',
+        isHealing: true,
+      }),
+      b('lw2', {
+        angleOffset: Math.PI,
+        length: 38,
+        width: 18,
+        shape: 'flared',
+        color: '#6ee7b7',
+        delay: 0.5,
+        damageMultiplier: 0.38,
+        reloadTime: 0.52,
+        bulletSpeed: 520,
+        bulletSize: 10,
+        bulletLifespan: 2.1,
+        penetration: 10,
+        recoil: 10,
+        bulletColor: '#22c55e',
+        isHealing: true,
+      }),
+    ],
+  },
 };
 
 export const ALL_TANK_LIST: TankClassConfig[] = Object.values(TANK_CLASSES);
+
+export function getStartingTankOptions(customTanks: TankClassConfig[] = []): TankClassConfig[] {
+  const map = resolveLookupMap(customTanks);
+  const stockBranchIds = Array.from(
+    new Set([
+      ...TANK_CLASSES.tank.upgradesTo,
+      ...ALL_TANK_LIST.filter(
+        (t) => !t.isCustom && t.tier === 1 && (t.parentIds.includes('tank') || t.parentIds.length === 0),
+      ).map((t) => t.id),
+    ]),
+  );
+  const resolvedStock = stockBranchIds
+    .map((id) => map[id])
+    .filter((t): t is TankClassConfig => Boolean(t));
+  const customStarters = customTanks.filter((t) => t.isStarter);
+  const result: TankClassConfig[] = [...resolvedStock];
+  for (const cs of customStarters) {
+    if (!result.some((r) => r.id === cs.id)) {
+      result.push(cs);
+    }
+  }
+  return result;
+}
+
+function resolveLookupMap(customTanks: TankClassConfig[] = []): Record<string, TankClassConfig> {
+  const map: Record<string, TankClassConfig> = {};
+  for (const [id, cls] of Object.entries(TANK_CLASSES)) {
+    map[id] = {
+      ...cls,
+      parentIds: [...cls.parentIds],
+      upgradesTo: [...cls.upgradesTo],
+    };
+  }
+  for (const c of customTanks) {
+    map[c.id] = {
+      ...c,
+      parentIds: [...c.parentIds],
+      upgradesTo: [...c.upgradesTo],
+    };
+  }
+  for (const c of customTanks) {
+    if (c.replacesStockId && TANK_CLASSES[c.replacesStockId]) {
+      const base = TANK_CLASSES[c.replacesStockId];
+      map[c.replacesStockId] = {
+        ...c,
+        id: c.replacesStockId,
+        parentIds: Array.from(new Set([...base.parentIds, ...c.parentIds])),
+        upgradesTo: Array.from(new Set([...base.upgradesTo, ...c.upgradesTo])),
+      };
+    }
+  }
+  for (const c of customTanks) {
+    for (const pid of c.parentIds) {
+      if (map[pid] && !map[pid].upgradesTo.includes(c.id) && c.replacesStockId !== pid) {
+        map[pid].upgradesTo.push(c.id);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Returns every tank class ID reachable from a starting tank root (including itself).
+ */
+export function getTreeClassIdsFromRoot(rootId: string, customTanks: TankClassConfig[] = []): Set<string> {
+  const map = resolveLookupMap(customTanks);
+  const visited = new Set<string>();
+  const start = map[rootId];
+  if (!start) return visited;
+  const stack: string[] = [rootId];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const cls = map[id];
+    if (!cls) continue;
+    for (const next of cls.upgradesTo) {
+      if (!visited.has(next)) stack.push(next);
+    }
+  }
+  return visited;
+}
+
+export function getEvolutionPreviewList(rootId: string, customTanks: TankClassConfig[] = []): TankClassConfig[] {
+  const map = resolveLookupMap(customTanks);
+  const ids = getTreeClassIdsFromRoot(rootId, customTanks);
+  return Array.from(ids)
+    .filter((id) => id !== rootId)
+    .map((id) => map[id])
+    .filter(Boolean);
+}
+
+export function isClassInStartingTree(
+  rootId: string | undefined,
+  classId: string,
+  customTanks: TankClassConfig[] = [],
+): boolean {
+  if (!rootId) return true;
+  if (rootId === 'tank') {
+    const map = resolveLookupMap(customTanks);
+    return Boolean(map[classId]);
+  }
+  return getTreeClassIdsFromRoot(rootId, customTanks).has(classId);
+}
 
 export function getTankClass(
   classId: string,
@@ -1102,10 +1482,24 @@ export function getTankClass(
   }
   const foundCustom = customTanks.find((t) => t.id === classId);
   if (foundCustom) return foundCustom;
+  const stockReplacement = customTanks.find((t) => t.replacesStockId === classId);
+  if (stockReplacement) return { ...stockReplacement, id: classId };
   return TANK_CLASSES[classId] ?? TANK_CLASSES.tank;
 }
 
 const VALID_BODY_SHAPES: BodyShape[] = ['circle', 'square', 'triangle', 'pentagon', 'hexagon', 'star'];
+const VALID_DECOR_SHAPES: DecorativeShape[] = [
+  'circle',
+  'rect',
+  'square',
+  'triangle',
+  'pentagon',
+  'hexagon',
+  'star',
+  'diamond',
+  'ring',
+  'cross',
+];
 const VALID_BARREL_SHAPES: BarrelConfig['shape'][] = [
   'rect',
   'trapezoid',
@@ -1198,6 +1592,11 @@ export function validateAndSanitizeTankConfig(input: unknown): {
         typeof rb.bulletKnockback === 'number' ? clampNum(rb.bulletKnockback, 0, 3, 1) : undefined,
       bulletSpin:
         typeof rb.bulletSpin === 'number' ? clampNum(rb.bulletSpin, -12, 12, 0) : undefined,
+      isHealing: typeof rb.isHealing === 'boolean' ? rb.isHealing : undefined,
+      label: typeof rb.label === 'string' && rb.label.trim() ? rb.label.trim().slice(0, 32) : undefined,
+      groupId: typeof rb.groupId === 'string' && rb.groupId.trim() ? rb.groupId.trim().slice(0, 32) : undefined,
+      locked: typeof rb.locked === 'boolean' ? rb.locked : undefined,
+      visible: typeof rb.visible === 'boolean' ? rb.visible : undefined,
     };
   });
 
@@ -1210,6 +1609,87 @@ export function validateAndSanitizeTankConfig(input: unknown): {
       ? raw.id.trim().slice(0, 48)
       : `custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
+  const VALID_ABILITY_TYPES = ['healing_aura', 'explosion', 'poison', 'homing'] as const;
+  const VALID_ACTIVATIONS = ['active', 'passive', 'on_hit', 'on_death', 'interval'] as const;
+
+  const abilities = Array.isArray(raw.abilities)
+    ? raw.abilities.slice(0, 8).map((ab, idx) => {
+        const ra = (ab && typeof ab === 'object' ? ab : {}) as Record<string, unknown>;
+        const abType = VALID_ABILITY_TYPES.includes(ra.type as (typeof VALID_ABILITY_TYPES)[number])
+          ? (ra.type as (typeof VALID_ABILITY_TYPES)[number])
+          : 'explosion';
+        const activation = VALID_ACTIVATIONS.includes(ra.activation as (typeof VALID_ACTIVATIONS)[number])
+          ? (ra.activation as (typeof VALID_ACTIVATIONS)[number])
+          : abType === 'healing_aura'
+          ? 'passive'
+          : abType === 'poison' || abType === 'homing'
+          ? 'on_hit'
+          : 'active';
+        return {
+          id: typeof ra.id === 'string' && ra.id.trim() ? ra.id.slice(0, 24) : `ab_${idx}_${abType}`,
+          type: abType,
+          enabled: typeof ra.enabled === 'boolean' ? ra.enabled : true,
+          activation,
+          cooldown: clampNum(ra.cooldown, 0.5, 30, abType === 'explosion' ? 5 : 4),
+          duration: clampNum(ra.duration, 0.2, 12, abType === 'poison' ? 3 : 1),
+          radius: clampNum(ra.radius, 40, 480, abType === 'healing_aura' ? 190 : abType === 'explosion' ? 160 : 320),
+          strength: clampNum(ra.strength, 1, 200, abType === 'explosion' ? 60 : abType === 'healing_aura' ? 18 : abType === 'poison' ? 14 : 6),
+          color: typeof ra.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(ra.color) ? ra.color : undefined,
+        };
+      })
+    : undefined;
+
+  const decorativeParts: DecorativePart[] | undefined = Array.isArray(raw.decorativeParts)
+    ? raw.decorativeParts.slice(0, 48).map((dp, idx) => {
+        const rd = (dp && typeof dp === 'object' ? dp : {}) as Record<string, unknown>;
+        const shape = VALID_DECOR_SHAPES.includes(rd.shape as DecorativeShape)
+          ? (rd.shape as DecorativeShape)
+          : 'circle';
+        return {
+          id: typeof rd.id === 'string' && rd.id.trim() ? rd.id.trim().slice(0, 32) : `dec_${idx}`,
+          name: typeof rd.name === 'string' && rd.name.trim() ? rd.name.trim().slice(0, 32) : `Part ${idx + 1}`,
+          groupId: typeof rd.groupId === 'string' && rd.groupId.trim() ? rd.groupId.trim().slice(0, 32) : undefined,
+          shape,
+          offsetX: clampNum(rd.offsetX, -120, 120, 0),
+          offsetY: clampNum(rd.offsetY, -120, 120, 0),
+          width: clampNum(rd.width, 4, 140, 18),
+          height: clampNum(rd.height, 4, 140, 18),
+          rotation: clampNum(rd.rotation, -Math.PI * 2, Math.PI * 2, 0),
+          color: typeof rd.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(rd.color) ? rd.color : undefined,
+          strokeColor: typeof rd.strokeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rd.strokeColor) ? rd.strokeColor : undefined,
+          strokeWidth: typeof rd.strokeWidth === 'number' ? clampNum(rd.strokeWidth, 0, 10, 2) : 2,
+          opacity: typeof rd.opacity === 'number' ? clampNum(rd.opacity, 0.05, 1, 1) : 1,
+          zIndex: Math.round(clampNum(rd.zIndex, -100, 100, 1)),
+          locked: typeof rd.locked === 'boolean' ? rd.locked : false,
+          visible: typeof rd.visible === 'boolean' ? rd.visible : true,
+        };
+      })
+    : undefined;
+
+  const layerGroups: LayerGroup[] | undefined = Array.isArray(raw.layerGroups)
+    ? raw.layerGroups.slice(0, 16).map((lg, idx) => {
+        const rg = (lg && typeof lg === 'object' ? lg : {}) as Record<string, unknown>;
+        return {
+          id: typeof rg.id === 'string' && rg.id.trim() ? rg.id.trim().slice(0, 32) : `grp_${idx}`,
+          name: typeof rg.name === 'string' && rg.name.trim() ? rg.name.trim().slice(0, 32) : `Group ${idx + 1}`,
+          collapsed: Boolean(rg.collapsed),
+          visible: rg.visible !== false,
+          order: typeof rg.order === 'number' && Number.isFinite(rg.order) ? Math.round(rg.order) : idx,
+        };
+      })
+    : undefined;
+
+  const rawTier = typeof raw.tier === 'number' && Number.isFinite(raw.tier) ? Math.round(clampNum(raw.tier, 0, 12, 3)) : 3;
+  const rawUnlock = typeof raw.unlockLevel === 'number' && Number.isFinite(raw.unlockLevel)
+    ? Math.round(clampNum(raw.unlockLevel, 1, 500, 1))
+    : 1;
+  const parentIds = Array.isArray(raw.parentIds)
+    ? Array.from(new Set(raw.parentIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim().slice(0, 48))))
+    : [];
+  const upgradesTo = Array.isArray(raw.upgradesTo)
+    ? Array.from(new Set(raw.upgradesTo.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim().slice(0, 48))))
+    : [];
+
   const config: TankClassConfig = {
     id,
     name,
@@ -1217,22 +1697,104 @@ export function validateAndSanitizeTankConfig(input: unknown): {
       typeof raw.description === 'string'
         ? raw.description.trim().slice(0, 140)
         : 'Custom engineered tank blueprint.',
-    tier: 3,
-    unlockLevel: 1,
-    parentIds: [],
-    upgradesTo: [],
+    tier: rawTier,
+    unlockLevel: rawUnlock,
+    parentIds,
+    upgradesTo,
     bodyShape,
     bodySize: clampNum(raw.bodySize, 14, 42, 24),
-    speedMultiplier: clampNum(raw.speedMultiplier, 0.5, 1.8, 1),
-    healthMultiplier: clampNum(raw.healthMultiplier, 0.5, 2.5, 1),
-    regenMultiplier: clampNum(raw.regenMultiplier, 0.2, 3, 1),
-    bodyDamageMultiplier: clampNum(raw.bodyDamageMultiplier, 0.5, 2.5, 1),
+    speedMultiplier: clampNum(raw.speedMultiplier, 0.5, 2.0, 1),
+    healthMultiplier: clampNum(raw.healthMultiplier, 0.5, 3.0, 1),
+    regenMultiplier: clampNum(raw.regenMultiplier, 0.2, 3.5, 1),
+    bodyDamageMultiplier: clampNum(raw.bodyDamageMultiplier, 0.5, 3.0, 1),
+    reloadMultiplier: clampNum(raw.reloadMultiplier, 0.4, 2.5, 1),
+    bulletDamageMultiplier: clampNum(raw.bulletDamageMultiplier, 0.3, 3.0, 1),
+    bulletSpeedMultiplier: clampNum(raw.bulletSpeedMultiplier, 0.4, 2.5, 1),
+    bulletPenetrationMultiplier: clampNum(raw.bulletPenetrationMultiplier, 0.4, 3.0, 1),
+    bulletSizeMultiplier: clampNum(raw.bulletSizeMultiplier, 0.5, 2.5, 1),
+    droneCountBonus: Math.round(clampNum(raw.droneCountBonus, 0, 12, 0)),
+    droneSpeedMultiplier: clampNum(raw.droneSpeedMultiplier, 0.5, 2.5, 1),
+    healingPowerMultiplier: clampNum(raw.healingPowerMultiplier, 0.2, 3.5, 1),
     fovMultiplier: clampNum(raw.fovMultiplier, 0.8, 1.6, 1.05),
     stealthFactor: clampNum(raw.stealthFactor, 0, 0.95, 0),
     color: typeof raw.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.color) ? raw.color : undefined,
     barrels,
+    abilities,
+    isHealer: typeof raw.isHealer === 'boolean' ? raw.isHealer : undefined,
     isCustom: true,
+    isStarter: typeof raw.isStarter === 'boolean' ? raw.isStarter : undefined,
+    replacesStockId: typeof raw.replacesStockId === 'string' && raw.replacesStockId.trim() ? raw.replacesStockId.trim().slice(0, 48) : undefined,
+    packId: typeof raw.packId === 'string' && raw.packId.trim() ? raw.packId.trim().slice(0, 48) : undefined,
+    bodyLabel: typeof raw.bodyLabel === 'string' && raw.bodyLabel.trim() ? raw.bodyLabel.trim().slice(0, 32) : undefined,
+    bodyLocked: typeof raw.bodyLocked === 'boolean' ? raw.bodyLocked : undefined,
+    bodyVisible: typeof raw.bodyVisible === 'boolean' ? raw.bodyVisible : undefined,
+    decorativeParts,
+    textDecorations: Array.isArray(raw.textDecorations)
+      ? raw.textDecorations
+          .slice(0, 32)
+          .filter((td): td is Record<string, unknown> => Boolean(td && typeof td === 'object'))
+          .map((td, idx): TankTextDecoration => ({
+            id: typeof td.id === 'string' && td.id.trim() ? td.id.trim().slice(0, 48) : `txt_${idx}`,
+            char: typeof td.char === 'string' ? Array.from(td.char.trim())[0] || 'A' : 'A',
+            color: typeof td.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(td.color) ? td.color : '#ffffff',
+            x: clampNum(td.x, -120, 120, 0),
+            y: clampNum(td.y, -120, 120, 0),
+            size: clampNum(td.size, 8, 72, 18),
+            rotation: clampNum(td.rotation, -Math.PI * 2, Math.PI * 2, 0),
+            visible: td.visible !== false,
+          }))
+      : undefined,
+    enabledUpgrades: Array.isArray(raw.enabledUpgrades)
+      ? (() => {
+          const validKeys = new Set<StatKey>([
+            'healthRegen',
+            'maxHealth',
+            'bodyDamage',
+            'bulletSpeed',
+            'bulletPenetration',
+            'bulletDamage',
+            'reload',
+            'movementSpeed',
+            'healingPower',
+          ]);
+          const list = Array.from(
+            new Set(raw.enabledUpgrades.filter((k): k is StatKey => typeof k === 'string' && validKeys.has(k as StatKey))),
+          );
+          return list.length > 0 ? list : undefined;
+        })()
+      : undefined,
+    statCapOverride:
+      typeof raw.statCapOverride === 'number' && Number.isFinite(raw.statCapOverride)
+        ? Math.max(1, Math.min(15, Math.round(raw.statCapOverride)))
+        : undefined,
+    statCaps:
+      raw.statCaps && typeof raw.statCaps === 'object'
+        ? (() => {
+            const validKeys: StatKey[] = [
+              'healthRegen',
+              'maxHealth',
+              'bodyDamage',
+              'bulletSpeed',
+              'bulletPenetration',
+              'bulletDamage',
+              'reload',
+              'movementSpeed',
+              'healingPower',
+            ];
+            const out: Partial<Record<StatKey, number>> = {};
+            const src = raw.statCaps as Record<string, unknown>;
+            for (const k of validKeys) {
+              const v = src[k];
+              if (typeof v === 'number' && Number.isFinite(v)) {
+                out[k] = Math.max(1, Math.min(15, Math.round(v)));
+              }
+            }
+            return Object.keys(out).length > 0 ? out : undefined;
+          })()
+        : undefined,
+    layerGroups,
     createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Date.now(),
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
   };
 
   return { valid: true, config };

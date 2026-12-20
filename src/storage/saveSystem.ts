@@ -1,6 +1,7 @@
-import { DEFAULT_SAVE_DATA } from '../game/constants.ts';
+import { DEFAULT_CONFIGURED_LEVEL_LIMIT, DEFAULT_SAVE_DATA, HARD_MAX_PLAYER_LEVEL } from '../game/constants.ts';
+import { DEFAULT_PACK_ID, DEFAULT_PACK_NAME, createPack, sanitizePack } from '../game/packs.ts';
 import { validateAndSanitizeTankConfig } from '../game/tanks.ts';
-import type { PlayerSaveData, TankClassConfig } from '../types/game.ts';
+import type { PlayerSaveData, TankClassConfig, TankPack } from '../types/game.ts';
 
 const LS_KEY = 'httos_io_save_v1';
 const LEGACY_LS_KEY = 'tank_io_unleashed_save_v1';
@@ -32,15 +33,73 @@ export function mergeSaveWithDefaults(raw: unknown): PlayerSaveData {
   }
   const obj = raw as Partial<PlayerSaveData>;
 
-  const validCustomTanks: TankClassConfig[] = [];
+  const validLegacyCustomTanks: TankClassConfig[] = [];
   if (Array.isArray(obj.customTanks)) {
     for (const ct of obj.customTanks) {
       const res = validateAndSanitizeTankConfig(ct);
       if (res.valid && res.config) {
-        validCustomTanks.push(res.config);
+        validLegacyCustomTanks.push(res.config);
       }
     }
   }
+
+  let packs: TankPack[] = [];
+  if (Array.isArray(obj.packs)) {
+    for (const p of obj.packs) {
+      const sanitized = sanitizePack(p);
+      if (sanitized) packs.push(sanitized);
+    }
+  }
+
+  // Seamless legacy migration: move flat customTanks into Default Pack without deleting data
+  if (packs.length === 0 && validLegacyCustomTanks.length > 0) {
+    packs = [
+      createPack(
+        DEFAULT_PACK_NAME,
+        'Migrated automatically from your previous custom tanks.',
+        validLegacyCustomTanks,
+        DEFAULT_PACK_ID,
+      ),
+    ];
+  } else if (packs.length > 0 && validLegacyCustomTanks.length > 0) {
+    // Ensure no legacy tank was lost if it wasn't present in any pack yet
+    const existingIds = new Set<string>();
+    for (const p of packs) {
+      for (const t of p.tanks) existingIds.add(t.id);
+    }
+    const missing = validLegacyCustomTanks.filter((t) => !existingIds.has(t.id));
+    if (missing.length > 0) {
+      const targetPack = packs[0];
+      targetPack.tanks = [...targetPack.tanks, ...missing.map((m) => ({ ...m, packId: targetPack.id }))];
+      targetPack.updatedAt = Date.now();
+    }
+  }
+
+  const activePackId =
+    typeof obj.activePackId === 'string' && packs.some((p) => p.id === obj.activePackId)
+      ? obj.activePackId
+      : packs.length > 0
+      ? packs[0].id
+      : null;
+
+  const loadedPackIds = Array.isArray(obj.loadedPackIds)
+    ? Array.from(new Set(obj.loadedPackIds.filter((id): id is string => typeof id === 'string' && packs.some((p) => p.id === id))))
+    : activePackId
+    ? [activePackId]
+    : [];
+
+  if (activePackId && !loadedPackIds.includes(activePackId)) {
+    loadedPackIds.unshift(activePackId);
+  }
+
+  // Mirror active pack's tanks into customTanks for backwards compatibility
+  const activePack = packs.find((p) => p.id === activePackId);
+  const mirroredCustomTanks = activePack ? activePack.tanks : validLegacyCustomTanks;
+
+  const sandboxConfiguredLevelLimit =
+    typeof obj.sandboxConfiguredLevelLimit === 'number' && Number.isFinite(obj.sandboxConfiguredLevelLimit)
+      ? Math.max(15, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(obj.sandboxConfiguredLevelLimit)))
+      : DEFAULT_CONFIGURED_LEVEL_LIMIT;
 
   const rawUi = (obj.ui ?? {}) as Partial<PlayerSaveData['ui']>;
   const uiTheme = rawUi.uiTheme === 'dark' ? 'dark' : 'light';
@@ -57,13 +116,48 @@ export function mergeSaveWithDefaults(raw: unknown): PlayerSaveData {
       typeof obj.sandboxBotCount === 'number' && Number.isFinite(obj.sandboxBotCount)
         ? Math.max(0, Math.min(30, Math.round(obj.sandboxBotCount)))
         : 0,
-    customTanks: validCustomTanks,
-    graphics: { ...DEFAULT_SAVE_DATA.graphics, ...(obj.graphics ?? {}) },
+    customTanks: mirroredCustomTanks,
+    packs,
+    activePackId,
+    loadedPackIds,
+    sandboxConfiguredLevelLimit,
+    sandboxLevelCapEnabled: obj.sandboxLevelCapEnabled !== false,
+    sandboxInstantMax: Boolean(obj.sandboxInstantMax),
+    graphics: (() => {
+      const mergedGfx = { ...DEFAULT_SAVE_DATA.graphics, ...(obj.graphics ?? {}) };
+      const validFps = [0, 30, 45, 60, 90, 120, 144] as const;
+      const fpsLimit = validFps.includes(mergedGfx.fpsLimit as (typeof validFps)[number])
+        ? mergedGfx.fpsLimit
+        : 0;
+      const cw = Number(mergedGfx.customResolutionWidth);
+      const ch = Number(mergedGfx.customResolutionHeight);
+      return {
+        ...mergedGfx,
+        fpsLimit,
+        lowDetailMode: Boolean(mergedGfx.lowDetailMode),
+        customResolutionEnabled: Boolean(mergedGfx.customResolutionEnabled),
+        customResolutionWidth: Number.isFinite(cw) ? Math.max(320, Math.min(3840, Math.round(cw))) : 1280,
+        customResolutionHeight: Number.isFinite(ch) ? Math.max(200, Math.min(2160, Math.round(ch))) : 720,
+      };
+    })(),
     controls: { ...DEFAULT_SAVE_DATA.controls, ...(obj.controls ?? {}) },
     audio: { ...DEFAULT_SAVE_DATA.audio, ...(obj.audio ?? {}) },
-    ui: { ...DEFAULT_SAVE_DATA.ui, ...rawUi, uiTheme },
+    ui: {
+      ...DEFAULT_SAVE_DATA.ui,
+      ...rawUi,
+      uiTheme,
+      showTeammateNames: rawUi.showTeammateNames !== false,
+    },
     stats: { ...DEFAULT_SAVE_DATA.stats, ...(obj.stats ?? {}) },
     matchHistory: Array.isArray(obj.matchHistory) ? obj.matchHistory.slice(0, 25) : [],
+    lastMatchXp:
+      typeof obj.lastMatchXp === 'number' && Number.isFinite(obj.lastMatchXp)
+        ? Math.max(0, Math.round(obj.lastMatchXp))
+        : 0,
+    lastMatchLevel:
+      typeof obj.lastMatchLevel === 'number' && Number.isFinite(obj.lastMatchLevel)
+        ? Math.max(1, Math.round(obj.lastMatchLevel))
+        : 1,
   };
 }
 

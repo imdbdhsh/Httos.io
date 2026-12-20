@@ -6,6 +6,7 @@ import { GarageView } from './components/GarageView.tsx';
 import { MainMenu } from './components/MainMenu.tsx';
 import { ServerBrowser } from './components/ServerBrowser.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
+import { StartingTankModal } from './components/StartingTankModal.tsx';
 import { TankEditor } from './components/TankEditor.tsx';
 import { DEFAULT_SAVE_DATA } from './game/constants.ts';
 import { validateAndSanitizeTankConfig } from './game/tanks.ts';
@@ -15,6 +16,7 @@ import type {
   ArenaConfig,
   ChatMessage,
   GameMode,
+  LobbyPlayerInfo,
   PlayerSaveData,
   TankClassConfig,
 } from './types/game.ts';
@@ -48,8 +50,14 @@ export default function App() {
   });
 
   const [activeMode, setActiveMode] = useState<GameMode>('ffa');
+  const [pendingStartMode, setPendingStartMode] = useState<GameMode | null>(null);
+  const [startingTankId, setStartingTankId] = useState<string | undefined>(undefined);
   const [isOnline, setIsOnline] = useState(false);
   const [onlineIsOwner, setOnlineIsOwner] = useState(false);
+  const [onlineIsAdmin, setOnlineIsAdmin] = useState(false);
+  const [onlineIsOfficial, setOnlineIsOfficial] = useState(false);
+  const [onlineLobbyPlayers, setOnlineLobbyPlayers] = useState<LobbyPlayerInfo[]>([]);
+  const [onlineBannedPlayers, setOnlineBannedPlayers] = useState<Array<{ id: string; name: string }>>([]);
   const [onlineArenaConfig, setOnlineArenaConfig] = useState<ArenaConfig | null>(null);
   const [onlineMyTankId, setOnlineMyTankId] = useState<string | null>(null);
   const [onlineChat, setOnlineChat] = useState<ChatMessage[]>([]);
@@ -105,18 +113,38 @@ export default function App() {
 
   const handlePlayOffline = useCallback((mode: GameMode) => {
     setIsOnline(false);
+    setOnlineIsOwner(false);
+    setOnlineIsAdmin(false);
+    setOnlineIsOfficial(false);
     setOnlineArenaConfig(null);
     setOnlineMyTankId(null);
     setTestTankConfig(undefined);
-    setActiveMode(mode);
-    setScreen('playing');
+    if (mode === 'test_arena') {
+      setStartingTankId(undefined);
+      setActiveMode(mode);
+      setScreen('playing');
+    } else {
+      setPendingStartMode(mode);
+    }
   }, []);
+
+  const handleConfirmStartingTank = useCallback(
+    (chosenTankId: string) => {
+      if (!pendingStartMode) return;
+      setStartingTankId(chosenTankId);
+      setActiveMode(pendingStartMode);
+      setPendingStartMode(null);
+      setScreen('playing');
+    },
+    [pendingStartMode],
+  );
 
   const handleTestTank = useCallback((config: TankClassConfig) => {
     updateEditorDraft(config);
     setIsOnline(false);
     setOnlineArenaConfig(null);
     setOnlineMyTankId(null);
+    setStartingTankId(undefined);
     setTestTankConfig(config);
     setActiveMode('test_arena');
     setScreen('playing');
@@ -128,13 +156,22 @@ export default function App() {
       arenaConfig: ArenaConfig;
       myTankId: string;
       isOwner: boolean;
+      isAdmin: boolean;
+      isOfficial: boolean;
+      players: LobbyPlayerInfo[];
+      bannedPlayers: Array<{ id: string; name: string }>;
       initialChat: ChatMessage[];
     }) => {
       setIsOnline(true);
       setOnlineIsOwner(payload.isOwner);
+      setOnlineIsAdmin(payload.isAdmin);
+      setOnlineIsOfficial(payload.isOfficial);
+      setOnlineLobbyPlayers(payload.players);
+      setOnlineBannedPlayers(payload.bannedPlayers);
       setOnlineArenaConfig(payload.arenaConfig);
       setOnlineMyTankId(payload.myTankId);
       setOnlineChat(payload.initialChat);
+      setStartingTankId(undefined);
       setTestTankConfig(undefined);
       setActiveMode(payload.arenaConfig.mode);
       setScreen('playing');
@@ -146,6 +183,7 @@ export default function App() {
     (result: {
       score: number;
       level: number;
+      xp?: number;
       kills: number;
       durationSec: number;
       tankName: string;
@@ -154,6 +192,12 @@ export default function App() {
     }) => {
       updateSave((prev) => ({
         ...prev,
+        ...(result.mode !== 'test_arena'
+          ? {
+              lastMatchXp: Math.max(0, Math.round(result.xp ?? 0)),
+              lastMatchLevel: Math.max(1, Math.round(result.level)),
+            }
+          : {}),
         stats: {
           totalKills: prev.stats.totalKills + result.kills,
           totalDeaths: prev.stats.totalDeaths + 1,
@@ -164,7 +208,13 @@ export default function App() {
           {
             id: `m_${Date.now()}`,
             date: Date.now(),
-            ...result,
+            score: result.score,
+            level: result.level,
+            kills: result.kills,
+            durationSec: result.durationSec,
+            tankName: result.tankName,
+            mode: result.mode,
+            online: result.online,
           },
           ...prev.matchHistory,
         ].slice(0, 25),
@@ -187,11 +237,16 @@ export default function App() {
         mode={activeMode}
         online={isOnline}
         onlineIsOwner={onlineIsOwner}
+        onlineIsAdmin={onlineIsAdmin}
+        onlineIsOfficial={onlineIsOfficial}
+        onlineLobbyPlayers={onlineLobbyPlayers}
+        onlineBannedPlayers={onlineBannedPlayers}
         mpClient={mpClientRef.current}
         onlineArenaConfig={onlineArenaConfig}
         onlineMyTankId={onlineMyTankId}
         onlineChat={onlineChat}
         save={save}
+        startingTankId={startingTankId}
         testTankConfig={testTankConfig}
         onUpdateSave={updateSave}
         onExitToMenu={() => {
@@ -200,6 +255,11 @@ export default function App() {
           }
           setIsOnline(false);
           setOnlineIsOwner(false);
+          setOnlineIsAdmin(false);
+          setOnlineIsOfficial(false);
+          setOnlineLobbyPlayers([]);
+          setOnlineBannedPlayers([]);
+          setStartingTankId(undefined);
           setScreen('menu');
         }}
         onReturnToEditor={() => {
@@ -229,6 +289,21 @@ export default function App() {
       <GarageView
         save={save}
         onUpdateSave={updateSave}
+        onEditTank={(tank) => {
+          if (tank.isCustom) {
+            updateEditorDraft(tank);
+          } else {
+            const copy: TankClassConfig = {
+              ...structuredClone(tank),
+              id: `custom_${tank.id}_${Date.now().toString(36)}`,
+              name: `${tank.name} Edit`,
+              isCustom: true,
+              packId: save.activePackId ?? undefined,
+            };
+            updateEditorDraft(copy);
+          }
+          setScreen('editor');
+        }}
         onBack={() => setScreen('menu')}
       />
     );
@@ -260,15 +335,25 @@ export default function App() {
   }
 
   return (
-    <MainMenu
-      save={save}
-      onUpdateSave={updateSave}
-      onPlayOffline={handlePlayOffline}
-      onOpenOnline={() => setScreen('servers')}
-      onOpenEditor={() => setScreen('editor')}
-      onOpenGarage={() => setScreen('garage')}
-      onOpenSettings={() => setScreen('settings')}
-      onOpenAbout={() => setScreen('about')}
-    />
+    <>
+      <MainMenu
+        save={save}
+        onUpdateSave={updateSave}
+        onPlayOffline={handlePlayOffline}
+        onOpenOnline={() => setScreen('servers')}
+        onOpenGarage={() => setScreen('garage')}
+        onOpenSettings={() => setScreen('settings')}
+        onOpenAbout={() => setScreen('about')}
+      />
+      {pendingStartMode && (
+        <StartingTankModal
+          mode={pendingStartMode}
+          teamColor={save.selectedColor}
+          customTanks={pendingStartMode === 'sandbox' ? save.customTanks : []}
+          onStart={handleConfirmStartingTank}
+          onCancel={() => setPendingStartMode(null)}
+        />
+      )}
+    </>
   );
 }

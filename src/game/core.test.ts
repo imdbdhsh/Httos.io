@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ALL_SHAPE_KINDS, SHAPE_SPECS } from './constants.ts';
+import { ALL_SHAPE_KINDS, DEFAULT_STOCK_PACK_ID, SHAPE_SPECS } from './constants.ts';
+import { mergeSaveWithDefaults } from '../storage/saveSystem.ts';
 import {
   SpatialHash,
   checkCircleCollision,
@@ -20,7 +21,14 @@ import {
   upgradeTankStat,
   xpRequiredForLevel,
 } from './progression.ts';
-import { ALL_TANK_LIST, TANK_CLASSES, validateAndSanitizeTankConfig } from './tanks.ts';
+import {
+  ALL_TANK_LIST,
+  TANK_CLASSES,
+  getEvolutionPreviewList,
+  getStartingTankOptions,
+  isClassInStartingTree,
+  validateAndSanitizeTankConfig,
+} from './tanks.ts';
 import type { TankEntity } from '../types/game.ts';
 
 function makeDummyTank(level = 1): TankEntity {
@@ -68,8 +76,8 @@ function makeDummyTank(level = 1): TankEntity {
   };
 }
 
-test('All 30 requested tank classes exist and have distinct barrel configurations', () => {
-  assert.equal(ALL_TANK_LIST.length, 30);
+test('All 35 requested tank classes (including Team Healer tree) exist and have barrels', () => {
+  assert.equal(ALL_TANK_LIST.length, 35);
   const required = [
     'tank', 'twin', 'triple_shot', 'triple_twin', 'twin_flank',
     'penta_shot', 'spread_shot', 'octo_tank', 'sniper', 'assassin',
@@ -77,6 +85,7 @@ test('All 30 requested tank classes exist and have distinct barrel configuration
     'manager', 'necromancer', 'factory', 'director', 'gunner',
     'streamliner', 'sprayer', 'destroyer', 'hybrid', 'annihilator',
     'skimmer', 'fighter', 'booster', 'tri_angle', 'battleship',
+    'medic', 'field_surgeon', 'combat_medic', 'vitalizer', 'lifeweaver',
   ];
   for (const id of required) {
     assert.ok(TANK_CLASSES[id], `Missing tank class: ${id}`);
@@ -235,5 +244,96 @@ test('evolveTankClass preserves full HP when godMode or infiniteHp is enabled', 
   tank.hp = 5;
   assert.equal(evolveTankClass(tank, 'annihilator', [], true), true);
   assert.equal(tank.hp, tank.maxHp);
+});
+
+test('Starting tank selection helpers include Medic and lock evolutions to the chosen tree', () => {
+  const starters = getStartingTankOptions();
+  const starterIds = starters.map((s) => s.id);
+  assert.ok(starterIds.includes('twin'));
+  assert.ok(starterIds.includes('sniper'));
+  assert.ok(starterIds.includes('director'));
+  assert.ok(starterIds.includes('tri_angle'));
+  assert.ok(starterIds.includes('medic'));
+
+  assert.equal(isClassInStartingTree('medic', 'field_surgeon'), true);
+  assert.equal(isClassInStartingTree('medic', 'combat_medic'), true);
+  assert.equal(isClassInStartingTree('medic', 'vitalizer'), true);
+  assert.equal(isClassInStartingTree('medic', 'lifeweaver'), true);
+  assert.equal(isClassInStartingTree('medic', 'overlord'), false);
+
+  const medicPreview = getEvolutionPreviewList('medic').map((t) => t.id);
+  assert.ok(medicPreview.includes('combat_medic'));
+  assert.ok(medicPreview.includes('lifeweaver'));
+});
+
+test('Custom tank validator preserves all 12 expanded stats, healing bullets, and abilities', () => {
+  const res = validateAndSanitizeTankConfig({
+    name: 'Support Nova',
+    healthMultiplier: 1.4,
+    bodyDamageMultiplier: 1.2,
+    speedMultiplier: 1.15,
+    reloadMultiplier: 1.3,
+    bulletDamageMultiplier: 0.9,
+    bulletSpeedMultiplier: 1.25,
+    bulletPenetrationMultiplier: 1.5,
+    bulletSizeMultiplier: 1.35,
+    droneCountBonus: 3,
+    droneSpeedMultiplier: 1.4,
+    healingPowerMultiplier: 2.0,
+    regenMultiplier: 1.8,
+    barrels: [{ isHealing: true, bulletSize: 12 }],
+    abilities: [
+      { type: 'explosion', enabled: true, activation: 'active', cooldown: 5, duration: 0.5, radius: 180, strength: 60, color: '#3b82f6' },
+      { type: 'poison', enabled: true, activation: 'on_hit', cooldown: 4, duration: 3, radius: 150, strength: 12, color: '#84cc16' },
+    ],
+  });
+  assert.equal(res.valid, true);
+  assert.equal(res.config?.healingPowerMultiplier, 2.0);
+  assert.equal(res.config?.droneCountBonus, 3);
+  assert.equal(res.config?.droneSpeedMultiplier, 1.4);
+  assert.equal(res.config?.bulletSizeMultiplier, 1.35);
+  assert.equal(res.config?.barrels[0].isHealing, true);
+  assert.equal(res.config?.abilities?.length, 2);
+  assert.equal(res.config?.abilities?.[0].color, '#3b82f6');
+});
+
+test('Level scaling significantly increases tank Max HP and GraphicsSettings migrate safely', () => {
+  const stats = createDefaultStats();
+  const baseCls = TANK_CLASSES.tank;
+  const hpLv1 = computeMaxHp(1, stats, baseCls);
+  const hpLv45 = computeMaxHp(45, stats, baseCls);
+  const hpLv120 = computeMaxHp(120, stats, baseCls);
+
+  assert.equal(hpLv1, 50);
+  assert.equal(hpLv45, 490);
+  assert.equal(hpLv120, 1240);
+  assert.ok(hpLv45 > hpLv1 * 8);
+  assert.equal(DEFAULT_STOCK_PACK_ID, 'pack_stock_defaults');
+
+  const migrated = mergeSaveWithDefaults({
+    graphics: {
+      fpsLimit: 90,
+      lowDetailMode: true,
+      customResolutionEnabled: true,
+      customResolutionWidth: 960,
+      customResolutionHeight: 540,
+    },
+  });
+  assert.equal(migrated.graphics.fpsLimit, 90);
+  assert.equal(migrated.graphics.lowDetailMode, true);
+  assert.equal(migrated.graphics.customResolutionEnabled, true);
+  assert.equal(migrated.graphics.customResolutionWidth, 960);
+  assert.equal(migrated.graphics.customResolutionHeight, 540);
+
+  const clamped = mergeSaveWithDefaults({
+    graphics: {
+      fpsLimit: 999,
+      customResolutionWidth: 50,
+      customResolutionHeight: 99999,
+    },
+  });
+  assert.equal(clamped.graphics.fpsLimit, 0);
+  assert.equal(clamped.graphics.customResolutionWidth, 320);
+  assert.equal(clamped.graphics.customResolutionHeight, 2160);
 });
 

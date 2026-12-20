@@ -146,8 +146,107 @@ export const STAT_DEFINITIONS: Array<{
   { key: 'movementSpeed', index: 8, label: 'Movement Speed', shortLabel: 'Speed', color: '#06b6d4' },
 ];
 
+export const HEALER_STAT_DEFINITIONS: Array<{
+  key: StatKey;
+  index: number;
+  label: string;
+  shortLabel: string;
+  color: string;
+}> = [
+  { key: 'healingPower', index: 1, label: 'Healing Power', shortLabel: 'Heal', color: '#16a34a' },
+  { key: 'reload', index: 2, label: 'Reload', shortLabel: 'Reload', color: '#22c55e' },
+  { key: 'bulletDamage', index: 3, label: 'Bullet Damage', shortLabel: 'B. Dmg', color: '#ef4444' },
+  { key: 'bodyDamage', index: 4, label: 'Body Damage', shortLabel: 'Body Dmg', color: '#a855f7' },
+  { key: 'maxHealth', index: 5, label: 'Health', shortLabel: 'Health', color: '#ec4899' },
+  { key: 'healthRegen', index: 6, label: 'Health Regeneration', shortLabel: 'Regen', color: '#f97316' },
+];
+
 export const MAX_STAT_LEVEL = 7;
-export const MAX_PLAYER_LEVEL = 45;
+export const MIN_CUSTOM_STAT_CAP = 1;
+export const MAX_CUSTOM_STAT_CAP = 15;
+
+export const ALL_STAT_DEFINITIONS: Array<{
+  key: StatKey;
+  index: number;
+  label: string;
+  shortLabel: string;
+  color: string;
+}> = [
+  { key: 'healthRegen', index: 1, label: 'Health Regen', shortLabel: 'Regen', color: '#f97316' },
+  { key: 'maxHealth', index: 2, label: 'Max Health', shortLabel: 'Max HP', color: '#ec4899' },
+  { key: 'bodyDamage', index: 3, label: 'Body Damage', shortLabel: 'Body Dmg', color: '#a855f7' },
+  { key: 'bulletSpeed', index: 4, label: 'Bullet Speed', shortLabel: 'B. Speed', color: '#38bdf8' },
+  { key: 'bulletPenetration', index: 5, label: 'Bullet Penetration', shortLabel: 'B. Pen', color: '#eab308' },
+  { key: 'bulletDamage', index: 6, label: 'Bullet Damage', shortLabel: 'B. Dmg', color: '#ef4444' },
+  { key: 'reload', index: 7, label: 'Reload', shortLabel: 'Reload', color: '#22c55e' },
+  { key: 'movementSpeed', index: 8, label: 'Movement Speed', shortLabel: 'Speed', color: '#06b6d4' },
+  { key: 'healingPower', index: 9, label: 'Bullet Healing Power', shortLabel: 'Heal', color: '#16a34a' },
+];
+
+export function getStatCapForTank(
+  tankClass: { statCapOverride?: number; statCaps?: Partial<Record<StatKey, number>> } | undefined,
+  stat: StatKey,
+): number {
+  const specific = tankClass?.statCaps?.[stat];
+  if (typeof specific === 'number' && Number.isFinite(specific)) {
+    return Math.max(MIN_CUSTOM_STAT_CAP, Math.min(MAX_CUSTOM_STAT_CAP, Math.round(specific)));
+  }
+  const base = tankClass?.statCapOverride;
+  if (typeof base === 'number' && Number.isFinite(base)) {
+    return Math.max(MIN_CUSTOM_STAT_CAP, Math.min(MAX_CUSTOM_STAT_CAP, Math.round(base)));
+  }
+  return MAX_STAT_LEVEL;
+}
+
+export function getActiveStatDefinitions(
+  tankClass: { isHealer?: boolean; enabledUpgrades?: StatKey[] } | undefined,
+): Array<{ key: StatKey; index: number; label: string; shortLabel: string; color: string }> {
+  if (tankClass?.enabledUpgrades && Array.isArray(tankClass.enabledUpgrades)) {
+    const allowed = new Set<StatKey>(tankClass.enabledUpgrades);
+    const list = ALL_STAT_DEFINITIONS.filter((d) => allowed.has(d.key));
+    return list.map((d, i) => ({ ...d, index: i + 1 }));
+  }
+  return tankClass?.isHealer ? HEALER_STAT_DEFINITIONS : STAT_DEFINITIONS;
+}
+
+export const MAX_PLAYER_LEVEL = 120;
+export const HARD_MAX_PLAYER_LEVEL = 500;
+export const DEFAULT_CONFIGURED_LEVEL_LIMIT = 120;
+export const CLASSIC_LEVEL_LIMIT = 45;
+export const LEVEL_LIMIT_PRESETS = [45, 60, 75, 90, 120] as const;
+
+export const DEFAULT_STOCK_PACK_ID = 'pack_stock_defaults';
+export const DEFAULT_STOCK_PACK_NAME = 'Default Tanks';
+
+export const PROGRESSION_TIERS: Array<{ tier: number; label: string; unlockLevel: number }> = [
+  { tier: 0, label: 'Starter', unlockLevel: 1 },
+  { tier: 1, label: 'Tier 1', unlockLevel: 15 },
+  { tier: 2, label: 'Tier 2', unlockLevel: 30 },
+  { tier: 3, label: 'Tier 3', unlockLevel: 45 },
+  { tier: 4, label: 'Tier 4', unlockLevel: 60 },
+  { tier: 5, label: 'Tier 5', unlockLevel: 75 },
+  { tier: 6, label: 'Tier 6', unlockLevel: 90 },
+  { tier: 7, label: 'Tier 7', unlockLevel: 105 },
+  { tier: 8, label: 'Tier 8', unlockLevel: 120 },
+];
+
+/** Default bot-lobby arena dimensions (2x width and 2x height vs legacy 2200/3000/4200). */
+export const DEFAULT_ARENA_SIZES = {
+  small: 4400,
+  medium: 6000,
+  large: 8400,
+} as const;
+
+/** Default bot counts reduced by 2 across all default bot-containing lobbies. */
+export const DEFAULT_BOT_COUNTS = {
+  fallback: 4, // was 6
+  ffa: 6, // was 8
+  two_teams: 6, // was 8
+  four_teams: 10, // was 12
+  offline: 9, // was 11
+  menuPreview: 5, // was 7
+  sandbox: 0, // unchanged
+} as const;
 
 export interface ShapeSpec {
   name: string;
@@ -389,6 +488,10 @@ export function createGraphicsPreset(preset: GraphicsSettings['preset']): Graphi
       simplifiedProjectiles: true,
       reducedEffects: true,
       lowMemoryMode: true,
+      lowDetailMode: true,
+      customResolutionEnabled: false,
+      customResolutionWidth: 1280,
+      customResolutionHeight: 720,
     };
   }
   if (preset === 'medium') {
@@ -414,6 +517,10 @@ export function createGraphicsPreset(preset: GraphicsSettings['preset']): Graphi
       simplifiedProjectiles: false,
       reducedEffects: false,
       lowMemoryMode: false,
+      lowDetailMode: false,
+      customResolutionEnabled: false,
+      customResolutionWidth: 1280,
+      customResolutionHeight: 720,
     };
   }
   if (preset === 'ultra') {
@@ -439,6 +546,10 @@ export function createGraphicsPreset(preset: GraphicsSettings['preset']): Graphi
       simplifiedProjectiles: false,
       reducedEffects: false,
       lowMemoryMode: false,
+      lowDetailMode: false,
+      customResolutionEnabled: false,
+      customResolutionWidth: 1280,
+      customResolutionHeight: 720,
     };
   }
   return {
@@ -463,6 +574,10 @@ export function createGraphicsPreset(preset: GraphicsSettings['preset']): Graphi
     simplifiedProjectiles: false,
     reducedEffects: false,
     lowMemoryMode: false,
+    lowDetailMode: false,
+    customResolutionEnabled: false,
+    customResolutionWidth: 1280,
+    customResolutionHeight: 720,
   };
 }
 
@@ -495,11 +610,14 @@ export const DEFAULT_UI_PREFS: UiPreferences = {
   showMinimap: true,
   showLeaderboard: true,
   showKillFeed: true,
+  showTeammateNames: true,
   colorblindPattern: 'none',
   mapTheme: 'classic',
   shapePreset: 'standard',
   rareShapeMultiplier: 1,
 };
+
+export const BOSS_SPAWN_COOLDOWN_SEC = 20 * 60; // 20 minutes
 
 export const DEFAULT_SAVE_DATA: PlayerSaveData = {
   playerName: 'Player',
@@ -508,6 +626,12 @@ export const DEFAULT_SAVE_DATA: PlayerSaveData = {
   selectedMode: 'ffa',
   sandboxBotCount: 0,
   customTanks: [],
+  packs: [],
+  activePackId: null,
+  loadedPackIds: [],
+  sandboxConfiguredLevelLimit: DEFAULT_CONFIGURED_LEVEL_LIMIT,
+  sandboxLevelCapEnabled: true,
+  sandboxInstantMax: false,
   graphics: createGraphicsPreset('high'),
   controls: DEFAULT_CONTROLS,
   audio: DEFAULT_AUDIO,
@@ -519,4 +643,6 @@ export const DEFAULT_SAVE_DATA: PlayerSaveData = {
     gamesPlayed: 0,
   },
   matchHistory: [],
+  lastMatchXp: 0,
+  lastMatchLevel: 1,
 };

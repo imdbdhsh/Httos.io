@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import {
+  AlertTriangle,
   Compass,
   Crosshair,
   Gamepad2,
@@ -11,12 +12,10 @@ import {
   Shield,
   Sliders,
   Sun,
-  Wrench,
 } from 'lucide-react';
-import { GAME_VERSION, TEAM_COLORS } from '../game/constants.ts';
+import { DEFAULT_BOT_COUNTS, DEFAULT_CONFIGURED_LEVEL_LIMIT, GAME_VERSION, TEAM_COLORS } from '../game/constants.ts';
 import { GameEngine } from '../game/engine.ts';
-import { drawTankPreview, renderGameWorld } from '../game/renderer.ts';
-import { getTankClass } from '../game/tanks.ts';
+import { renderGameWorld } from '../game/renderer.ts';
 import type { GameMode, PlayerSaveData } from '../types/game.ts';
 
 interface MainMenuProps {
@@ -24,7 +23,6 @@ interface MainMenuProps {
   onUpdateSave: (updater: (prev: PlayerSaveData) => PlayerSaveData) => void;
   onPlayOffline: (mode: GameMode) => void;
   onOpenOnline: () => void;
-  onOpenEditor: () => void;
   onOpenGarage: () => void;
   onOpenSettings: () => void;
   onOpenAbout: () => void;
@@ -42,15 +40,12 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   onUpdateSave,
   onPlayOffline,
   onOpenOnline,
-  onOpenEditor,
   onOpenGarage,
   onOpenSettings,
   onOpenAbout,
 }) => {
   const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const selectedTank = getTankClass(save.selectedTankId, save.customTanks);
   const colorMeta = TEAM_COLORS[save.selectedColor];
   const isDark = save.ui.uiTheme === 'dark';
   const effectiveMapTheme =
@@ -74,7 +69,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         shapeDensity: 0.9,
         shapePreset: save.ui.shapePreset,
         rareShapeMultiplier: save.ui.rareShapeMultiplier,
-        botCount: 7,
+        botCount: DEFAULT_BOT_COUNTS.menuPreview,
         botDifficulty: 'normal',
         bossEnabled: false,
         friendlyFire: false,
@@ -82,7 +77,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         teamColors: ['blue', 'red', 'green', 'purple', 'cyan', 'orange'],
         obstaclesEnabled: false,
         mapTheme: effectiveMapTheme,
-        levelCap: 45,
+        levelCap: DEFAULT_CONFIGURED_LEVEL_LIMIT,
       },
       {},
       false,
@@ -143,15 +138,6 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     };
   }, [save.graphics, save.ui.colorblindPattern, effectiveMapTheme, save.ui.shapePreset, save.ui.rareShapeMultiplier]);
 
-  // Live selected tank preview
-  useEffect(() => {
-    const canvas = previewCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    drawTankPreview(ctx, canvas.width, canvas.height, selectedTank, save.selectedColor, -Math.PI / 7);
-  }, [selectedTank, save.selectedColor]);
-
   // Enter / Space starts game unless typing in input
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -201,7 +187,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
       </button>
 
-      <main className="relative z-10 w-full max-w-4xl flex flex-col items-center gap-6">
+      <main className="relative z-10 w-full max-w-4xl flex flex-col items-center gap-5">
         {/* Title Lockup */}
         <header className="flex flex-col items-center text-center gap-2">
           <div className="flex items-center gap-3">
@@ -215,15 +201,26 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </h1>
           </div>
           <p className="text-sm text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-center gap-2">
-            <span>Tank: {selectedTank.name}</span>
-            <span aria-hidden="true">·</span>
             <span>Color: {colorMeta.name}</span>
             <span aria-hidden="true">·</span>
             <span>{MODE_OPTIONS.find((m) => m.id === save.selectedMode)?.label ?? 'Free For All'}</span>
             <span aria-hidden="true">·</span>
+            <span>Best Score: <strong className="font-mono text-sky-600 dark:text-sky-400">{save.stats.highScore.toLocaleString()}</strong></span>
+            <span aria-hidden="true">·</span>
             <span className="font-mono text-slate-500 dark:text-slate-400">v{GAME_VERSION}</span>
           </p>
         </header>
+
+        {/* Online Lobbies Notice */}
+        <div
+          role="alert"
+          className="w-full rounded-xl bg-amber-500/15 border border-amber-500/45 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex items-start gap-2.5 shadow-sm backdrop-blur-sm"
+        >
+          <AlertTriangle className="w-4 h-4 sm:w-5 sm:h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div>
+            <strong className="font-bold">Notice:</strong> Online lobbies are currently down and may never actually come online. You can still play offline or self-host a local server on your own device via <strong>Online</strong>.
+          </div>
+        </div>
 
         {/* Central Launch Panel */}
         <section className="w-full grid grid-cols-1 lg:grid-cols-12 gap-5 bg-white/95 dark:bg-slate-900/92 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-7 shadow-xl backdrop-blur-sm">
@@ -277,12 +274,12 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
               <button
                 type="button"
                 data-start="true"
                 onClick={() => onPlayOffline(save.selectedMode)}
-                className="h-12 px-5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white font-display font-bold text-base flex items-center justify-center gap-2 shadow-md transition-colors whitespace-nowrap"
+                className="h-14 px-5 rounded-xl bg-sky-500 hover:bg-sky-400 active:scale-[0.99] text-white font-display font-bold text-lg flex items-center justify-center gap-2 shadow-md transition-all whitespace-nowrap"
               >
                 <Play className="w-5 h-5 fill-current" />
                 <span>Play</span>
@@ -290,8 +287,17 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
               <button
                 type="button"
+                onClick={onOpenGarage}
+                className="h-14 px-5 rounded-xl bg-purple-600 hover:bg-purple-500 active:scale-[0.99] text-white font-display font-bold text-lg flex items-center justify-center gap-2 shadow-md transition-all whitespace-nowrap"
+              >
+                <Shield className="w-5 h-5" />
+                <span>Garage</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={onOpenOnline}
-                className="h-12 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-white font-display font-bold text-base flex items-center justify-center gap-2 shadow-md transition-colors whitespace-nowrap"
+                className="h-14 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 active:scale-[0.99] text-white font-display font-bold text-lg flex items-center justify-center gap-2 shadow-md transition-all whitespace-nowrap"
               >
                 <Globe className="w-5 h-5" />
                 <span>Online</span>
@@ -299,32 +305,22 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
           </div>
 
-          {/* Right Column: Selected Tank + Navigation */}
+          {/* Right Column: Secondary Navigation */}
           <div className="lg:col-span-5 flex flex-col justify-between gap-4 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 pt-5 lg:pt-0 lg:pl-6">
-            <div className="flex items-center gap-4 bg-slate-50 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
-              <canvas
-                ref={previewCanvasRef}
-                width={84}
-                height={84}
-                className="w-20 h-20 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shrink-0"
-              />
-              <div className="min-w-0 flex-1">
-                <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Select Tank</div>
-                <div className="text-lg font-display font-bold text-slate-900 dark:text-white truncate">{selectedTank.name}</div>
-                <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                  {selectedTank.isCustom ? 'Custom Tank' : `Tier ${selectedTank.tier} · Level ${selectedTank.unlockLevel}`}
-                </div>
-                <div className="mt-1.5 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
-                  Best Score: <span className="font-mono font-bold text-sky-600 dark:text-sky-400">{save.stats.highScore.toLocaleString()}</span>
-                </div>
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 p-4 flex flex-col gap-1.5">
+              <div className="text-sm font-display font-bold text-slate-900 dark:text-white">
+                Tank Packs &amp; Customizing
               </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Open <strong>Garage</strong> to browse Default Tanks and Custom Packs, pick your tank color, or press <strong>Edit</strong> on any tank to customize it in the editor. You&apos;ll choose your starting tank each time you press <strong>Play</strong>.
+              </p>
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
                 onClick={() => onPlayOffline(save.selectedMode)}
-                className="h-10 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
+                className="h-12 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
               >
                 <Gamepad2 className="w-4 h-4 text-sky-500" />
                 <span>Offline</span>
@@ -333,7 +329,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               <button
                 type="button"
                 onClick={onOpenOnline}
-                className="h-10 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
+                className="h-12 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
               >
                 <Compass className="w-4 h-4 text-emerald-500" />
                 <span>Servers</span>
@@ -341,26 +337,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
               <button
                 type="button"
-                onClick={onOpenEditor}
-                className="h-10 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
-              >
-                <Wrench className="w-4 h-4 text-amber-500" />
-                <span>Tank Editor</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenGarage}
-                className="h-10 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
-              >
-                <Shield className="w-4 h-4 text-purple-500" />
-                <span>Garage</span>
-              </button>
-
-              <button
-                type="button"
                 onClick={onOpenSettings}
-                className="h-10 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
+                className="h-12 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
               >
                 <Settings className="w-4 h-4 text-slate-500 dark:text-slate-300" />
                 <span>Settings</span>
@@ -369,7 +347,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               <button
                 type="button"
                 onClick={onOpenAbout}
-                className="h-10 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
+                className="h-12 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap border border-slate-200 dark:border-slate-700"
               >
                 <Info className="w-4 h-4 text-slate-500 dark:text-slate-300" />
                 <span>About</span>

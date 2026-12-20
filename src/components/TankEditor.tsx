@@ -1,37 +1,80 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
-  Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Crosshair,
   Download,
-  FlipHorizontal2,
+  Eye,
+  EyeOff,
+  FolderPlus,
   Grid3x3,
-  Orbit,
+  Layers,
+  Lock,
+  Maximize2,
+  Package,
+  PanelLeft,
+  PanelRight,
   Play,
   Plus,
-  RotateCw,
+  Redo2,
+  Replace,
+  RotateCcw,
   Save,
+  Sliders,
   Sparkles,
   Trash2,
+  Undo2,
+  Unlock,
   Upload,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import { TEAM_COLORS } from '../game/constants.ts';
-import { darkenHexColor } from '../game/physics.ts';
-import { drawBarrel, drawBulletShape, drawTankBodyShape } from '../game/renderer.ts';
-import { validateAndSanitizeTankConfig } from '../game/tanks.ts';
+import {
+  HARD_MAX_PLAYER_LEVEL,
+  PROGRESSION_TIERS,
+  TEAM_COLORS,
+} from '../game/constants.ts';
+import {
+  DEFAULT_PACK_ID,
+  DEFAULT_PACK_NAME,
+  PACK_STORAGE_LIMIT_BYTES,
+  addTankToPack,
+  addUpgradeLink,
+  createPack,
+  estimateTotalStorageBytes,
+  formatBytes,
+  removeUpgradeLink,
+  toggleStarterTank,
+} from '../game/packs.ts';
+import {
+  drawBarrel,
+  drawDecorativePart,
+  drawTankBodyShape,
+  drawTankPreview,
+} from '../game/renderer.ts';
+import { ALL_TANK_LIST, validateAndSanitizeTankConfig } from '../game/tanks.ts';
 import type {
+  AbilityActivation,
+  AbilityType,
   BarrelConfig,
   BarrelShape,
   BodyShape,
   BulletShape,
+  DecorativePart,
+  DecorativeShape,
+  LayerGroup,
   PlayerSaveData,
   ProjectileType,
+  TankAbilityConfig,
   TankClassConfig,
   WeaponBehavior,
 } from '../types/game.ts';
+import { PackManagerModal } from './PackManagerModal.tsx';
 
 interface TankEditorProps {
   save: PlayerSaveData;
@@ -42,20 +85,22 @@ interface TankEditorProps {
   onBack: () => void;
 }
 
-interface PreviewShot {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  angle: number;
-  spin: number;
-  radius: number;
-  life: number;
-  maxLife: number;
-  shape?: BulletShape;
-  type: ProjectileType;
-  color?: string;
-  trail?: boolean;
+type SelectionRef =
+  | { kind: 'body' }
+  | { kind: 'barrel'; id: string }
+  | { kind: 'deco'; id: string }
+  | null;
+
+type DragMode =
+  | { type: 'pan'; startX: number; startY: number; origPanX: number; origPanY: number }
+  | { type: 'move'; sel: { kind: 'barrel' | 'deco'; id: string }; startWX: number; startWY: number; origX: number; origY: number }
+  | { type: 'resize'; sel: { kind: 'barrel' | 'deco'; id: string }; origLen: number; origW: number }
+  | { type: 'rotate'; sel: { kind: 'barrel' | 'deco'; id: string } };
+
+const MAX_UNDO = 40;
+
+function genId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
 function makeDefaultBarrel(id: string, patch: Partial<BarrelConfig> = {}): BarrelConfig {
@@ -82,13 +127,35 @@ function makeDefaultBarrel(id: string, patch: Partial<BarrelConfig> = {}): Barre
     projectileCount: 1,
     autoFire: false,
     maxDrones: 4,
+    visible: true,
+    locked: false,
     ...patch,
   };
 }
 
-function makeDefaultCustomTank(): TankClassConfig {
+function makeDefaultDecoPart(shape: DecorativeShape = 'ring'): DecorativePart {
   return {
-    id: `custom_${Date.now()}`,
+    id: genId('dec'),
+    name: `${shape.charAt(0).toUpperCase() + shape.slice(1)} Part`,
+    shape,
+    offsetX: 0,
+    offsetY: 0,
+    width: shape === 'rect' ? 36 : 26,
+    height: shape === 'rect' ? 12 : 26,
+    rotation: 0,
+    color: '#e2e8f0',
+    strokeColor: '#334155',
+    strokeWidth: 2,
+    opacity: 0.9,
+    zIndex: 1,
+    visible: true,
+    locked: false,
+  };
+}
+
+function makeDefaultCustomTank(packId?: string): TankClassConfig {
+  return {
+    id: genId('custom'),
     name: 'Custom Tank',
     description: 'Custom tank design.',
     tier: 3,
@@ -101,1433 +168,1936 @@ function makeDefaultCustomTank(): TankClassConfig {
     healthMultiplier: 1.1,
     regenMultiplier: 1,
     bodyDamageMultiplier: 1,
+    reloadMultiplier: 1,
+    bulletDamageMultiplier: 1,
+    bulletSpeedMultiplier: 1,
+    bulletPenetrationMultiplier: 1,
+    bulletSizeMultiplier: 1,
+    droneCountBonus: 0,
+    droneSpeedMultiplier: 1,
+    healingPowerMultiplier: 1,
     fovMultiplier: 1.08,
     stealthFactor: 0,
-    barrels: [makeDefaultBarrel('b_1')],
+    barrels: [makeDefaultBarrel(genId('b'), { label: 'Main Cannon' })],
+    decorativeParts: [],
+    layerGroups: [],
+    abilities: [],
     isCustom: true,
+    packId,
+    bodyLabel: 'Hull Body',
+    bodyLocked: false,
+    bodyVisible: true,
     createdAt: Date.now(),
+    updatedAt: Date.now(),
   };
 }
 
-type PresetId = 'basic' | 'twin' | 'quad' | 'octo' | 'sniper' | 'destroyer' | 'drone';
+function barrelBoxCorners(b: BarrelConfig): { tipX: number; tipY: number; rotX: number; rotY: number; cx: number; cy: number } {
+  const cos = Math.cos(b.angleOffset);
+  const sin = Math.sin(b.angleOffset);
+  const localTipX = b.offsetX + b.length;
+  const localTipY = b.offsetY;
+  const localCx = b.offsetX + b.length * 0.5;
+  const localCy = b.offsetY;
+  const localRotX = b.offsetX + b.length + 22;
+  const localRotY = b.offsetY;
+  return {
+    tipX: localTipX * cos - localTipY * sin,
+    tipY: localTipX * sin + localTipY * cos,
+    rotX: localRotX * cos - localRotY * sin,
+    rotY: localRotX * sin + localRotY * cos,
+    cx: localCx * cos - localCy * sin,
+    cy: localCx * sin + localCy * cos,
+  };
+}
 
-const STARTER_PRESETS: Array<{ id: PresetId; label: string }> = [
-  { id: 'basic', label: 'Basic' },
-  { id: 'twin', label: 'Twin' },
-  { id: 'quad', label: 'Quad' },
-  { id: 'octo', label: 'Octo' },
-  { id: 'sniper', label: 'Sniper' },
-  { id: 'destroyer', label: 'Destroyer' },
-  { id: 'drone', label: 'Drone' },
-];
+function decoHandles(d: DecorativePart): { resizeX: number; resizeY: number; rotX: number; rotY: number } {
+  const cos = Math.cos(d.rotation);
+  const sin = Math.sin(d.rotation);
+  const hw = d.width * 0.5;
+  const hh = d.height * 0.5;
+  return {
+    resizeX: d.offsetX + hw * cos - hh * sin,
+    resizeY: d.offsetY + hw * sin + hh * cos,
+    rotX: d.offsetX + (hw + 20) * cos,
+    rotY: d.offsetY + (hw + 20) * sin,
+  };
+}
 
-function createPresetBarrels(preset: PresetId): BarrelConfig[] {
-  const ts = Date.now().toString(36);
-  if (preset === 'basic') {
-    return [makeDefaultBarrel(`b_${ts}_1`, { length: 48, width: 20 })];
-  }
-  if (preset === 'twin') {
-    return [
-      makeDefaultBarrel(`b_${ts}_1`, { offsetY: -11, length: 46, width: 17, delay: 0 }),
-      makeDefaultBarrel(`b_${ts}_2`, { offsetY: 11, length: 46, width: 17, delay: 0.5 }),
-    ];
-  }
-  if (preset === 'quad') {
-    return [0, 1, 2, 3].map((i) =>
-      makeDefaultBarrel(`b_${ts}_${i}`, {
-        angleOffset: (i * Math.PI) / 2,
-        length: 44,
-        width: 18,
-      }),
-    );
-  }
-  if (preset === 'octo') {
-    return Array.from({ length: 8 }, (_, i) =>
-      makeDefaultBarrel(`b_${ts}_${i}`, {
-        angleOffset: (i * Math.PI) / 4,
-        length: 42,
-        width: 16,
-        delay: i % 2 === 0 ? 0 : 0.5,
-      }),
-    );
-  }
-  if (preset === 'sniper') {
-    return [
-      makeDefaultBarrel(`b_${ts}_1`, {
-        length: 68,
-        width: 17,
-        shape: 'twin_rail',
-        reloadTime: 0.72,
-        bulletSpeed: 920,
-        damageMultiplier: 1.65,
-        penetration: 24,
-        bulletTrail: true,
-        spread: 0.005,
-      }),
-    ];
-  }
-  if (preset === 'destroyer') {
-    return [
-      makeDefaultBarrel(`b_${ts}_1`, {
-        length: 48,
-        width: 34,
-        shape: 'rounded',
-        reloadTime: 1.05,
-        bulletSpeed: 460,
-        bulletSize: 19,
-        damageMultiplier: 2.9,
-        penetration: 40,
-        recoil: 170,
-        bulletKnockback: 1.8,
-      }),
-    ];
-  }
-  return [
-    makeDefaultBarrel(`b_${ts}_1`, {
-      angleOffset: Math.PI / 2,
-      length: 34,
-      width: 24,
-      shape: 'drone_spawner',
-      projectileType: 'drone',
-      weaponBehavior: 'homing',
-      bulletShape: 'triangle',
-      reloadTime: 0.9,
-      bulletSpeed: 390,
-      bulletSize: 11,
-      bulletLifespan: 20,
-      maxDrones: 4,
-    }),
-    makeDefaultBarrel(`b_${ts}_2`, {
-      angleOffset: -Math.PI / 2,
-      length: 34,
-      width: 24,
-      shape: 'drone_spawner',
-      projectileType: 'drone',
-      weaponBehavior: 'homing',
-      bulletShape: 'triangle',
-      delay: 0.5,
-      reloadTime: 0.9,
-      bulletSpeed: 390,
-      bulletSize: 11,
-      bulletLifespan: 20,
-      maxDrones: 4,
-    }),
-  ];
+function hitTestBarrel(b: BarrelConfig, wx: number, wy: number): boolean {
+  const cos = Math.cos(-b.angleOffset);
+  const sin = Math.sin(-b.angleOffset);
+  const lx = wx * cos - wy * sin;
+  const ly = wx * sin + wy * cos;
+  return lx >= b.offsetX - 6 && lx <= b.offsetX + b.length + 6 && Math.abs(ly - b.offsetY) <= Math.max(12, b.width * 0.6 + 6);
+}
+
+function hitTestDeco(d: DecorativePart, wx: number, wy: number): boolean {
+  const dx = wx - d.offsetX;
+  const dy = wy - d.offsetY;
+  const cos = Math.cos(-d.rotation);
+  const sin = Math.sin(-d.rotation);
+  const lx = dx * cos - dy * sin;
+  const ly = dx * sin + dy * cos;
+  return Math.abs(lx) <= Math.max(12, d.width * 0.5 + 6) && Math.abs(ly) <= Math.max(12, d.height * 0.5 + 6);
 }
 
 export const TankEditor: React.FC<TankEditorProps> = ({
   save,
-  draft: externalDraft,
+  draft,
   onDraftChange,
   onUpdateSave,
   onTestTank,
   onBack,
 }) => {
-  const [draft, setDraftState] = useState<TankClassConfig>(() => {
-    if (externalDraft) return structuredClone(externalDraft);
-    const existing = save.customTanks.find((t) => t.id === save.selectedTankId);
-    return existing ? structuredClone(existing) : makeDefaultCustomTank();
+  const activePack = useMemo(
+    () => save.packs.find((p) => p.id === save.activePackId) ?? save.packs[0] ?? null,
+    [save.packs, save.activePackId],
+  );
+
+  const [tank, setTank] = useState<TankClassConfig>(() => {
+    if (draft) return structuredClone(draft);
+    const first = activePack?.tanks[0];
+    if (first) return structuredClone(first);
+    return makeDefaultCustomTank(activePack?.id);
   });
 
-  const setDraft = (updater: TankClassConfig | ((prev: TankClassConfig) => TankClassConfig)) => {
-    setDraftState((prev) => {
-      const next = typeof updater === 'function' ? updater(prev) : updater;
-      onDraftChange(next);
-      return next;
-    });
-  };
+  const [undoStack, setUndoStack] = useState<TankClassConfig[]>([]);
+  const [redoStack, setRedoStack] = useState<TankClassConfig[]>([]);
+  const [saveState, setSaveState] = useState<'saved' | 'dirty'>('saved');
 
-  useEffect(() => {
-    if (!externalDraft) {
-      onDraftChange(draft);
-    }
-    // Sync initial draft on mount if parent has no draft yet
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // Selection & sidebars
+  const [selection, setSelection] = useState<SelectionRef>(() =>
+    tank.barrels[0] ? { kind: 'barrel', id: tank.barrels[0].id } : { kind: 'body' },
+  );
+  const [leftTab, setLeftTab] = useState<'layers' | 'library'>('layers');
+  const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 900 : true));
+  const [rightOpen, setRightOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true));
+  const [packModalOpen, setPackModalOpen] = useState(false);
+  const [packModalTab, setPackModalTab] = useState<'packs' | 'tanks' | 'replace'>('packs');
+  const [statusNote, setStatusNote] = useState<string | null>(null);
 
-  const [selectedBarrelId, setSelectedBarrelId] = useState<string>(draft.barrels[0]?.id ?? '');
-  const [activeTab, setActiveTab] = useState<'barrel' | 'weapon' | 'body' | 'json'>('barrel');
-  const [spinPreview, setSpinPreview] = useState(false);
-  const [liveFirePreview, setLiveFirePreview] = useState(true);
+  // Canvas view state
+  const [zoom, setZoom] = useState(2.2);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
   const [showGrid, setShowGrid] = useState(true);
   const [showSymmetry, setShowSymmetry] = useState(true);
-  const [previewZoom, setPreviewZoom] = useState(1);
-  const [previewAngle, setPreviewAngle] = useState(-Math.PI / 6);
-  const [jsonInput, setJsonInput] = useState('');
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; sel: { kind: 'barrel' | 'deco'; id: string } } | null>(null);
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const previewShotsRef = useRef<PreviewShot[]>([]);
-  const barrelFireTimersRef = useRef<Record<string, number>>({});
-  const stateRef = useRef({
-    draft,
-    teamColor: save.selectedColor,
-    previewAngle,
-    spinPreview,
-    liveFirePreview,
-    showGrid,
-    showSymmetry,
-    previewZoom,
-    selectedBarrelId,
+  // Property section accordions
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({
+    transform: true,
+    appearance: true,
+    combat: true,
+    stats: false,
+    abilities: false,
+    progression: true,
   });
 
-  const selectedBarrel = draft.barrels.find((b) => b.id === selectedBarrelId) ?? draft.barrels[0];
-  stateRef.current = {
-    draft,
-    teamColor: save.selectedColor,
-    previewAngle,
-    spinPreview,
-    liveFirePreview,
-    showGrid,
-    showSymmetry,
-    previewZoom,
-    selectedBarrelId: selectedBarrel?.id ?? '',
-  };
+  // Inline layer rename
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
+  const [renameVal, setRenameVal] = useState('');
 
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const miniPreviewRef = useRef<HTMLCanvasElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const importRef = useRef<HTMLInputElement | null>(null);
+
+  // Pointer & multitouch gesture refs
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const dragRef = useRef<DragMode | null>(null);
+  const pinchRef = useRef<{ dist: number; zoom: number; midX: number; midY: number; panX: number; panY: number } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ time: number; selKey: string }>({ time: 0, selKey: '' });
+  const undoSnapshotRef = useRef<TankClassConfig | null>(null);
+
+  const storageBytes = useMemo(() => estimateTotalStorageBytes(save.packs), [save.packs]);
+  const storagePct = Math.min(100, Math.round((storageBytes / PACK_STORAGE_LIMIT_BYTES) * 100));
+
+  // Keep draft synced upstream
   useEffect(() => {
-    if (draft.barrels.length > 0 && !draft.barrels.some((b) => b.id === selectedBarrelId)) {
-      setSelectedBarrelId(draft.barrels[0].id);
-    }
-  }, [draft.barrels, selectedBarrelId]);
+    onDraftChange(tank);
+  }, [tank, onDraftChange]);
 
-  // Animated preview loop (supports spin + live firing + grid + symmetry guides + zoom)
-  useEffect(() => {
-    let raf = 0;
-    let last = performance.now();
+  const flashNote = useCallback((msg: string) => {
+    setStatusNote(msg);
+    window.setTimeout(() => setStatusNote((prev) => (prev === msg ? null : prev)), 2500);
+  }, []);
 
-    const drawFrame = (now: number) => {
-      raf = requestAnimationFrame(drawFrame);
-      const dt = Math.min((now - last) / 1000, 0.05);
-      last = now;
-
-      const s = stateRef.current;
-      let angle = s.previewAngle;
-      if (s.spinPreview) {
-        angle += 1.25 * dt;
-        setPreviewAngle(angle);
+  const commitTank = useCallback((updater: (prev: TankClassConfig) => TankClassConfig, pushHistory = true) => {
+    setTank((prev) => {
+      if (pushHistory) {
+        setUndoStack((s) => [...s.slice(-(MAX_UNDO - 1)), structuredClone(prev)]);
+        setRedoStack([]);
       }
+      const next = updater(structuredClone(prev));
+      next.updatedAt = Date.now();
+      return next;
+    });
+    setSaveState('dirty');
+  }, []);
 
+  const handleUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setRedoStack((r) => [...r, structuredClone(tank)]);
+      setTank(last);
+      setSaveState('dirty');
+      return prev.slice(0, -1);
+    });
+  }, [tank]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setUndoStack((u) => [...u, structuredClone(tank)]);
+      setTank(last);
+      setSaveState('dirty');
+      return prev.slice(0, -1);
+    });
+  }, [tank]);
+
+  // Keyboard shortcuts: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y, Escape
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key === 'Escape') {
+        setContextMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleUndo, handleRedo]);
+
+  const handleSaveToPack = useCallback(
+    (tankToSave: TankClassConfig = tank) => {
+      const sanitized = validateAndSanitizeTankConfig(tankToSave);
+      if (!sanitized.valid || !sanitized.config) {
+        flashNote(sanitized.error || 'Invalid tank configuration');
+        return false;
+      }
+      const cfg = sanitized.config;
+      onUpdateSave((prev) => {
+        let packs = [...prev.packs];
+        let targetPackId = prev.activePackId && packs.some((p) => p.id === prev.activePackId) ? prev.activePackId : packs[0]?.id ?? null;
+        if (!targetPackId) {
+          const created = createPack(DEFAULT_PACK_NAME, 'Your custom tank pack.', [], DEFAULT_PACK_ID);
+          packs = [created];
+          targetPackId = created.id;
+        }
+        packs = packs.map((p) => (p.id === targetPackId ? addTankToPack(p, { ...cfg, packId: targetPackId }) : p));
+        const active = packs.find((p) => p.id === targetPackId);
+        return {
+          ...prev,
+          packs,
+          activePackId: targetPackId,
+          loadedPackIds: Array.from(new Set([...prev.loadedPackIds, targetPackId])),
+          customTanks: active ? active.tanks : [],
+        };
+      });
+      setSaveState('saved');
+      flashNote(`Saved "${cfg.name}" to pack`);
+      return true;
+    },
+    [tank, onUpdateSave, flashNote],
+  );
+
+  const handleFitToScreen = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const minDim = Math.min(el.clientWidth, el.clientHeight);
+    let maxReach = tank.bodySize * 1.6;
+    for (const b of tank.barrels) {
+      maxReach = Math.max(maxReach, Math.hypot(b.offsetX + b.length, b.offsetY) + b.width * 0.5);
+    }
+    for (const d of tank.decorativeParts ?? []) {
+      maxReach = Math.max(maxReach, Math.hypot(d.offsetX, d.offsetY) + Math.max(d.width, d.height) * 0.5);
+    }
+    const nextZoom = Math.max(0.6, Math.min(4.5, (minDim * 0.34) / Math.max(24, maxReach)));
+    setZoom(Number(nextZoom.toFixed(2)));
+    setPan({ x: 0, y: 0 });
+  }, [tank]);
+
+  const screenToWorld = useCallback(
+    (clientX: number, clientY: number) => {
       const canvas = canvasRef.current;
-      if (!canvas) return;
+      if (!canvas) return { wx: 0, wy: 0, sx: 0, sy: 0 };
+      const rect = canvas.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const wx = (sx - rect.width / 2 - pan.x) / zoom;
+      const wy = (sy - rect.height / 2 - pan.y) / zoom;
+      return { wx, wy, sx, sy };
+    },
+    [pan, zoom],
+  );
+
+  // Canvas rendering
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
+
+    const draw = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      const width = canvas.width;
-      const height = canvas.height;
-      const cx = width / 2;
-      const cy = height / 2;
-      const minDim = Math.min(width, height);
-      const baseScale = (minDim / (Math.max(14, s.draft.bodySize) * 5.2)) * s.previewZoom;
+      const isDark = document.documentElement.dataset.theme === 'dark';
+      ctx.save();
+      ctx.scale(dpr, dpr);
 
-      ctx.clearRect(0, 0, width, height);
-
-      // Background grid
-      if (s.showGrid) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
-        ctx.lineWidth = 1;
-        const step = 20 * s.previewZoom;
-        for (let x = cx % step; x < width; x += step) {
-          ctx.beginPath();
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, height);
-          ctx.stroke();
-        }
-        for (let y = cy % step; y < height; y += step) {
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          ctx.lineTo(width, y);
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
-
-      // Symmetry guides
-      if (s.showSymmetry) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.28)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 4]);
-        for (let i = 0; i < 4; i++) {
-          const a = (i * Math.PI) / 4;
-          ctx.beginPath();
-          ctx.moveTo(cx - Math.cos(a) * width, cy - Math.sin(a) * width);
-          ctx.lineTo(cx + Math.cos(a) * width, cy + Math.sin(a) * width);
-          ctx.stroke();
-        }
-        ctx.beginPath();
-        ctx.arc(cx, cy, s.draft.bodySize * baseScale * 1.9, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Live fire simulation
-      if (s.liveFirePreview) {
-        const activeIds = new Set(s.draft.barrels.map((b) => b.id));
-        for (const key of Object.keys(barrelFireTimersRef.current)) {
-          if (!activeIds.has(key)) delete barrelFireTimersRef.current[key];
-        }
-
-        for (const barrel of s.draft.barrels) {
-          if (barrelFireTimersRef.current[barrel.id] === undefined) {
-            barrelFireTimersRef.current[barrel.id] = barrel.delay * Math.max(0.15, barrel.reloadTime);
-          }
-          barrelFireTimersRef.current[barrel.id] -= dt;
-          if (barrelFireTimersRef.current[barrel.id] <= 0) {
-            barrelFireTimersRef.current[barrel.id] = Math.max(0.14, barrel.reloadTime);
-            const fireAngle = angle + barrel.angleOffset;
-            const cos = Math.cos(fireAngle);
-            const sin = Math.sin(fireAngle);
-            const muzzleLocalX = barrel.offsetX + barrel.length;
-            const muzzleLocalY = barrel.offsetY;
-            const spawnX = (muzzleLocalX * cos - muzzleLocalY * sin) * baseScale;
-            const spawnY = (muzzleLocalX * sin + muzzleLocalY * cos) * baseScale;
-            const count = Math.max(1, barrel.projectileCount || 1);
-            const speedPx = Math.min(340, barrel.bulletSpeed * 0.34) * baseScale;
-
-            for (let p = 0; p < count; p++) {
-              const frac = count > 1 ? p / (count - 1) - 0.5 : 0;
-              const shotAngle = fireAngle + frac * barrel.spread + (Math.random() - 0.5) * barrel.spread * 0.35;
-              previewShotsRef.current.push({
-                x: spawnX,
-                y: spawnY,
-                vx: Math.cos(shotAngle) * speedPx,
-                vy: Math.sin(shotAngle) * speedPx,
-                angle: shotAngle,
-                spin: barrel.bulletSpin ?? 0,
-                radius: Math.max(3, barrel.bulletSize * baseScale),
-                life: 0,
-                maxLife: 1.15,
-                shape: barrel.bulletShape,
-                type: barrel.projectileType,
-                color: barrel.bulletColor,
-                trail: barrel.bulletTrail,
-              });
-            }
-          }
-        }
-
-        const nextShots: PreviewShot[] = [];
-        for (const shot of previewShotsRef.current) {
-          shot.life += dt;
-          shot.x += shot.vx * dt;
-          shot.y += shot.vy * dt;
-          shot.angle += shot.spin * dt;
-          if (shot.life < shot.maxLife && Math.hypot(shot.x, shot.y) < width) {
-            nextShots.push(shot);
-          }
-        }
-        previewShotsRef.current = nextShots.slice(-60);
-      } else if (previewShotsRef.current.length > 0) {
-        previewShotsRef.current = [];
-      }
-
-      const col = TEAM_COLORS[s.teamColor];
+      // Neutral canvas backdrop
+      ctx.fillStyle = isDark ? '#0b1120' : '#f1f5f9';
+      ctx.fillRect(0, 0, w, h);
 
       ctx.save();
-      ctx.translate(cx, cy);
+      ctx.translate(w / 2 + pan.x, h / 2 + pan.y);
+      ctx.scale(zoom, zoom);
 
-      // Render preview bullets
-      for (const shot of previewShotsRef.current) {
-        const fillHex = shot.color || col.fill;
-        const strokeHex = shot.color ? darkenHexColor(shot.color, 0.25) : col.stroke;
-        if (shot.trail) {
-          ctx.save();
-          ctx.strokeStyle = fillHex;
-          ctx.globalAlpha = 0.32;
-          ctx.lineWidth = shot.radius * 1.05;
-          ctx.lineCap = 'round';
-          ctx.beginPath();
-          ctx.moveTo(shot.x, shot.y);
-          ctx.lineTo(
-            shot.x - Math.cos(shot.angle) * shot.radius * 2.4,
-            shot.y - Math.sin(shot.angle) * shot.radius * 2.4,
-          );
-          ctx.stroke();
-          ctx.restore();
+      // Optional grid
+      if (showGrid) {
+        const step = 10;
+        const halfW = w / (2 * zoom) + Math.abs(pan.x / zoom) + step * 2;
+        const halfH = h / (2 * zoom) + Math.abs(pan.y / zoom) + step * 2;
+        ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.08)';
+        ctx.lineWidth = 1 / zoom;
+        ctx.beginPath();
+        for (let gx = Math.floor(-halfW / step) * step; gx <= halfW; gx += step) {
+          ctx.moveTo(gx, -halfH);
+          ctx.lineTo(gx, halfH);
         }
+        for (let gy = Math.floor(-halfH / step) * step; gy <= halfH; gy += step) {
+          ctx.moveTo(-halfW, gy);
+          ctx.lineTo(halfW, gy);
+        }
+        ctx.stroke();
+
+        // Axes
+        ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.32)' : 'rgba(15,23,42,0.22)';
+        ctx.lineWidth = 1.25 / zoom;
+        ctx.beginPath();
+        ctx.moveTo(-halfW, 0);
+        ctx.lineTo(halfW, 0);
+        ctx.moveTo(0, -halfH);
+        ctx.lineTo(0, halfH);
+        ctx.stroke();
+      }
+
+      // Symmetry guide (vertical & horizontal facing cue)
+      if (showSymmetry) {
         ctx.save();
-        ctx.fillStyle = fillHex;
-        ctx.strokeStyle = strokeHex;
-        ctx.lineWidth = 2;
-        ctx.lineJoin = 'round';
-        const effectiveShape =
-          shot.shape ??
-          (shot.type === 'drone' || shot.type === 'swarm'
-            ? 'triangle'
-            : shot.type === 'trap'
-            ? 'star'
-            : 'circle');
-        drawBulletShape(ctx, effectiveShape, shot.x, shot.y, shot.radius, shot.angle);
-        ctx.fill();
+        ctx.strokeStyle = isDark ? 'rgba(56,189,248,0.45)' : 'rgba(2,132,199,0.42)';
+        ctx.lineWidth = 1.5 / zoom;
+        ctx.setLineDash([6 / zoom, 5 / zoom]);
+        ctx.beginPath();
+        ctx.moveTo(-160, 0);
+        ctx.lineTo(160, 0);
         ctx.stroke();
         ctx.restore();
       }
 
-      // Draw barrels
-      for (const barrel of s.draft.barrels) {
-        drawBarrel(ctx, barrel, baseScale, angle);
-        if (s.selectedBarrelId && barrel.id === s.selectedBarrelId) {
+      const hiddenGroups = new Set((tank.layerGroups ?? []).filter((g) => g.visible === false).map((g) => g.id));
+      const sortedParts = [...(tank.decorativeParts ?? [])]
+        .filter((p) => p.visible !== false && (!p.groupId || !hiddenGroups.has(p.groupId)))
+        .sort((a, b) => a.zIndex - b.zIndex);
+
+      // Decorative behind
+      for (const p of sortedParts) {
+        if (p.zIndex < 0) drawDecorativePart(ctx, p, 1, 0);
+      }
+
+      // Barrels
+      for (const b of tank.barrels) {
+        if (b.visible === false || (b.groupId && hiddenGroups.has(b.groupId))) continue;
+        drawBarrel(ctx, b, 1, 0);
+      }
+
+      // Body
+      if (tank.bodyVisible !== false) {
+        const col = TEAM_COLORS[save.selectedColor];
+        ctx.fillStyle = tank.color || col.fill;
+        ctx.strokeStyle = col.stroke;
+        ctx.lineWidth = 3;
+        ctx.lineJoin = 'round';
+        drawTankBodyShape(ctx, tank.bodyShape, 0, 0, tank.bodySize, 0);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Decorative above
+      for (const p of sortedParts) {
+        if (p.zIndex >= 0) drawDecorativePart(ctx, p, 1, 0);
+      }
+
+      // Selection outline & interactive transform handles
+      if (selection?.kind === 'body') {
+        ctx.save();
+        ctx.strokeStyle = '#0ea5e9';
+        ctx.lineWidth = 2 / zoom;
+        ctx.setLineDash([5 / zoom, 4 / zoom]);
+        ctx.beginPath();
+        ctx.arc(0, 0, tank.bodySize + 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      } else if (selection?.kind === 'barrel') {
+        const b = tank.barrels.find((x) => x.id === selection.id);
+        if (b) {
           ctx.save();
-          ctx.rotate(angle + barrel.angleOffset);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 2;
-          ctx.setLineDash([4, 3]);
-          ctx.strokeRect(
-            barrel.offsetX * baseScale - 3,
-            (barrel.offsetY - barrel.width / 2) * baseScale - 3,
-            barrel.length * baseScale + 6,
-            barrel.width * baseScale + 6,
-          );
+          ctx.rotate(b.angleOffset);
+          ctx.strokeStyle = '#0ea5e9';
+          ctx.lineWidth = 2 / zoom;
+          ctx.setLineDash([5 / zoom, 3 / zoom]);
+          ctx.strokeRect(b.offsetX - 2, b.offsetY - b.width / 2 - 2, b.length + 4, b.width + 4);
+          ctx.setLineDash([]);
+          // Rotate stem
+          ctx.beginPath();
+          ctx.moveTo(b.offsetX + b.length, b.offsetY);
+          ctx.lineTo(b.offsetX + b.length + 22, b.offsetY);
+          ctx.stroke();
           ctx.restore();
+
+          const hnd = barrelBoxCorners(b);
+          // Resize handle (square)
+          const hs = 8 / zoom;
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#0284c7';
+          ctx.lineWidth = 2 / zoom;
+          ctx.fillRect(hnd.tipX - hs, hnd.tipY - hs, hs * 2, hs * 2);
+          ctx.strokeRect(hnd.tipX - hs, hnd.tipY - hs, hs * 2, hs * 2);
+
+          // Rotate handle (circle)
+          ctx.beginPath();
+          ctx.arc(hnd.rotX, hnd.rotY, 8 / zoom, 0, Math.PI * 2);
+          ctx.fillStyle = '#0ea5e9';
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2 / zoom;
+          ctx.stroke();
+        }
+      } else if (selection?.kind === 'deco') {
+        const d = tank.decorativeParts?.find((x) => x.id === selection.id);
+        if (d) {
+          ctx.save();
+          ctx.translate(d.offsetX, d.offsetY);
+          ctx.rotate(d.rotation);
+          ctx.strokeStyle = '#8b5cf6';
+          ctx.lineWidth = 2 / zoom;
+          ctx.setLineDash([5 / zoom, 3 / zoom]);
+          ctx.strokeRect(-d.width / 2 - 2, -d.height / 2 - 2, d.width + 4, d.height + 4);
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(d.width / 2, 0);
+          ctx.lineTo(d.width / 2 + 20, 0);
+          ctx.stroke();
+          ctx.restore();
+
+          const hnd = decoHandles(d);
+          const hs = 8 / zoom;
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#7c3aed';
+          ctx.lineWidth = 2 / zoom;
+          ctx.fillRect(hnd.resizeX - hs, hnd.resizeY - hs, hs * 2, hs * 2);
+          ctx.strokeRect(hnd.resizeX - hs, hnd.resizeY - hs, hs * 2, hs * 2);
+
+          ctx.beginPath();
+          ctx.arc(hnd.rotX, hnd.rotY, 8 / zoom, 0, Math.PI * 2);
+          ctx.fillStyle = '#8b5cf6';
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2 / zoom;
+          ctx.stroke();
         }
       }
 
-      // Draw body
-      ctx.fillStyle = s.draft.color || col.fill;
-      ctx.strokeStyle = s.draft.color ? darkenHexColor(s.draft.color, 0.25) : col.stroke;
-      ctx.lineWidth = Math.max(2, 3 * baseScale);
-      ctx.lineJoin = 'round';
-      drawTankBodyShape(ctx, s.draft.bodyShape, 0, 0, s.draft.bodySize * baseScale, angle);
-      ctx.fill();
+      // Center / Pivot indicator
+      ctx.strokeStyle = isDark ? '#f8fafc' : '#0f172a';
+      ctx.lineWidth = 1.5 / zoom;
+      const pv = 5 / zoom;
+      ctx.beginPath();
+      ctx.moveTo(-pv, 0);
+      ctx.lineTo(pv, 0);
+      ctx.moveTo(0, -pv);
+      ctx.lineTo(0, pv);
       ctx.stroke();
 
       ctx.restore();
+      ctx.restore();
     };
 
-    raf = requestAnimationFrame(drawFrame);
-    return () => cancelAnimationFrame(raf);
-  }, []);
+    draw();
+    const ro = new ResizeObserver(draw);
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [tank, selection, zoom, pan, showGrid, showSymmetry, save.selectedColor]);
 
-  const showMsg = (type: 'ok' | 'err', text: string) => {
-    setFeedback({ type, text });
-    setTimeout(() => setFeedback(null), 3200);
+  // Mini live preview
+  useEffect(() => {
+    const c = miniPreviewRef.current;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    drawTankPreview(ctx, c.width, c.height, tank, save.selectedColor, -Math.PI / 8);
+  }, [tank, save.selectedColor]);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
   };
+
+  // Pointer event handlers (Mouse + Touch + Stylus unified)
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setContextMenu(null);
+    const { wx, wy, sx, sy } = screenToWorld(e.clientX, e.clientY);
+    activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+    // Two-finger pinch zoom & pan
+    if (activePointersRef.current.size === 2) {
+      clearLongPress();
+      dragRef.current = null;
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      pinchRef.current = {
+        dist,
+        zoom,
+        midX: (pts[0].x + pts[1].x) * 0.5,
+        midY: (pts[0].y + pts[1].y) * 0.5,
+        panX: pan.x,
+        panY: pan.y,
+      };
+      return;
+    }
+
+    const hitRadius = Math.max(14, 24 / zoom); // Generous touch hitbox (~44px screen target)
+
+    // 1. Check active selection's transform handles first
+    if (selection?.kind === 'barrel') {
+      const b = tank.barrels.find((x) => x.id === selection.id);
+      if (b && !b.locked) {
+        const hnd = barrelBoxCorners(b);
+        if (Math.hypot(wx - hnd.rotX, wy - hnd.rotY) <= hitRadius) {
+          undoSnapshotRef.current = structuredClone(tank);
+          dragRef.current = { type: 'rotate', sel: selection };
+          return;
+        }
+        if (Math.hypot(wx - hnd.tipX, wy - hnd.tipY) <= hitRadius) {
+          undoSnapshotRef.current = structuredClone(tank);
+          dragRef.current = { type: 'resize', sel: selection, origLen: b.length, origW: b.width };
+          return;
+        }
+      }
+    } else if (selection?.kind === 'deco') {
+      const d = tank.decorativeParts?.find((x) => x.id === selection.id);
+      if (d && !d.locked) {
+        const hnd = decoHandles(d);
+        if (Math.hypot(wx - hnd.rotX, wy - hnd.rotY) <= hitRadius) {
+          undoSnapshotRef.current = structuredClone(tank);
+          dragRef.current = { type: 'rotate', sel: selection };
+          return;
+        }
+        if (Math.hypot(wx - hnd.resizeX, wy - hnd.resizeY) <= hitRadius) {
+          undoSnapshotRef.current = structuredClone(tank);
+          dragRef.current = { type: 'resize', sel: selection, origLen: d.width, origW: d.height };
+          return;
+        }
+      }
+    }
+
+    // 2. Hit test decorative parts above body (reverse order)
+    const decoParts = [...(tank.decorativeParts ?? [])].filter((p) => p.visible !== false).reverse();
+    for (const d of decoParts) {
+      if (d.zIndex >= 0 && hitTestDeco(d, wx, wy)) {
+        const sel: SelectionRef = { kind: 'deco', id: d.id };
+        setSelection(sel);
+        const now = Date.now();
+        const key = `deco:${d.id}`;
+        if (now - lastTapRef.current.time < 320 && lastTapRef.current.selKey === key) {
+          setRightOpen(true);
+        }
+        lastTapRef.current = { time: now, selKey: key };
+        if (!d.locked) {
+          undoSnapshotRef.current = structuredClone(tank);
+          dragRef.current = { type: 'move', sel: { kind: 'deco', id: d.id }, startWX: wx, startWY: wy, origX: d.offsetX, origY: d.offsetY };
+        }
+        longPressTimerRef.current = window.setTimeout(() => {
+          setContextMenu({ x: e.clientX, y: e.clientY, sel: { kind: 'deco', id: d.id } });
+          dragRef.current = null;
+        }, 520);
+        return;
+      }
+    }
+
+    // 3. Hit test barrels (reverse order)
+    for (let i = tank.barrels.length - 1; i >= 0; i--) {
+      const b = tank.barrels[i];
+      if (b.visible === false) continue;
+      if (hitTestBarrel(b, wx, wy)) {
+        setSelection({ kind: 'barrel', id: b.id });
+        const now = Date.now();
+        const key = `barrel:${b.id}`;
+        if (now - lastTapRef.current.time < 320 && lastTapRef.current.selKey === key) {
+          setRightOpen(true);
+        }
+        lastTapRef.current = { time: now, selKey: key };
+        if (!b.locked) {
+          undoSnapshotRef.current = structuredClone(tank);
+          dragRef.current = { type: 'move', sel: { kind: 'barrel', id: b.id }, startWX: wx, startWY: wy, origX: b.offsetX, origY: b.offsetY };
+        }
+        longPressTimerRef.current = window.setTimeout(() => {
+          setContextMenu({ x: e.clientX, y: e.clientY, sel: { kind: 'barrel', id: b.id } });
+          dragRef.current = null;
+        }, 520);
+        return;
+      }
+    }
+
+    // 4. Hit test decorative behind
+    for (const d of decoParts) {
+      if (d.zIndex < 0 && hitTestDeco(d, wx, wy)) {
+        setSelection({ kind: 'deco', id: d.id });
+        if (!d.locked) {
+          undoSnapshotRef.current = structuredClone(tank);
+          dragRef.current = { type: 'move', sel: { kind: 'deco', id: d.id }, startWX: wx, startWY: wy, origX: d.offsetX, origY: d.offsetY };
+        }
+        return;
+      }
+    }
+
+    // 5. Hit test body
+    if (tank.bodyVisible !== false && Math.hypot(wx, wy) <= tank.bodySize + 4) {
+      setSelection({ kind: 'body' });
+      const now = Date.now();
+      if (now - lastTapRef.current.time < 320 && lastTapRef.current.selKey === 'body') {
+        setRightOpen(true);
+      }
+      lastTapRef.current = { time: now, selKey: 'body' };
+      return;
+    }
+
+    // 6. Tap outside: deselect + start canvas pan
+    setSelection(null);
+    dragRef.current = { type: 'pan', startX: sx, startY: sy, origPanX: pan.x, origPanY: pan.y };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const { wx, wy, sx, sy } = screenToWorld(e.clientX, e.clientY);
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+    }
+
+    // Two-finger pinch zoom & pan
+    if (activePointersRef.current.size === 2 && pinchRef.current) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const nextZoom = Math.max(0.5, Math.min(5, pinchRef.current.zoom * (dist / pinchRef.current.dist)));
+      setZoom(Number(nextZoom.toFixed(2)));
+      setPan({
+        x: pinchRef.current.panX + (midX - pinchRef.current.midX),
+        y: pinchRef.current.panY + (midY - pinchRef.current.midY),
+      });
+      return;
+    }
+
+    const drag = dragRef.current;
+    if (!drag) return;
+    if (Math.hypot(sx, sy) > 0) clearLongPress();
+
+    if (drag.type === 'pan') {
+      setPan({ x: drag.origPanX + (sx - drag.startX), y: drag.origPanY + (sy - drag.startY) });
+      return;
+    }
+
+    if (drag.type === 'move') {
+      if (drag.sel.kind === 'barrel') {
+        setTank((prev) => ({
+          ...prev,
+          barrels: prev.barrels.map((b) => {
+            if (b.id !== drag.sel.id) return b;
+            const cos = Math.cos(-b.angleOffset);
+            const sin = Math.sin(-b.angleOffset);
+            const dwx = wx - drag.startWX;
+            const dwy = wy - drag.startWY;
+            const dlx = dwx * cos - dwy * sin;
+            const dly = dwx * sin + dwy * cos;
+            return {
+              ...b,
+              offsetX: Math.round(Math.max(-40, Math.min(60, drag.origX + dlx))),
+              offsetY: Math.round(Math.max(-50, Math.min(50, drag.origY + dly))),
+            };
+          }),
+        }));
+      } else {
+        setTank((prev) => ({
+          ...prev,
+          decorativeParts: (prev.decorativeParts ?? []).map((d) =>
+            d.id === drag.sel.id
+              ? {
+                  ...d,
+                  offsetX: Math.round(Math.max(-120, Math.min(120, drag.origX + (wx - drag.startWX)))),
+                  offsetY: Math.round(Math.max(-120, Math.min(120, drag.origY + (wy - drag.startWY)))),
+                }
+              : d,
+          ),
+        }));
+      }
+      setSaveState('dirty');
+      return;
+    }
+
+    if (drag.type === 'resize') {
+      if (drag.sel.kind === 'barrel') {
+        setTank((prev) => ({
+          ...prev,
+          barrels: prev.barrels.map((b) => {
+            if (b.id !== drag.sel.id) return b;
+            const cos = Math.cos(-b.angleOffset);
+            const sin = Math.sin(-b.angleOffset);
+            const lx = wx * cos - wy * sin;
+            const nextLen = Math.round(Math.max(10, Math.min(95, lx - b.offsetX)));
+            return { ...b, length: nextLen };
+          }),
+        }));
+      } else {
+        setTank((prev) => ({
+          ...prev,
+          decorativeParts: (prev.decorativeParts ?? []).map((d) => {
+            if (d.id !== drag.sel.id) return d;
+            const dx = wx - d.offsetX;
+            const dy = wy - d.offsetY;
+            const cos = Math.cos(-d.rotation);
+            const sin = Math.sin(-d.rotation);
+            const lx = Math.abs(dx * cos - dy * sin) * 2;
+            const ly = Math.abs(dx * sin + dy * cos) * 2;
+            return {
+              ...d,
+              width: Math.round(Math.max(6, Math.min(140, lx))),
+              height: Math.round(Math.max(6, Math.min(140, ly))),
+            };
+          }),
+        }));
+      }
+      setSaveState('dirty');
+      return;
+    }
+
+    if (drag.type === 'rotate') {
+      if (drag.sel.kind === 'barrel') {
+        const angle = Math.atan2(wy, wx);
+        const snapped = e.shiftKey ? Math.round(angle / (Math.PI / 12)) * (Math.PI / 12) : angle;
+        setTank((prev) => ({
+          ...prev,
+          barrels: prev.barrels.map((b) => (b.id === drag.sel.id ? { ...b, angleOffset: Number(snapped.toFixed(3)) } : b)),
+        }));
+      } else {
+        setTank((prev) => ({
+          ...prev,
+          decorativeParts: (prev.decorativeParts ?? []).map((d) => {
+            if (d.id !== drag.sel.id) return d;
+            const angle = Math.atan2(wy - d.offsetY, wx - d.offsetX);
+            const snapped = e.shiftKey ? Math.round(angle / (Math.PI / 12)) * (Math.PI / 12) : angle;
+            return { ...d, rotation: Number(snapped.toFixed(3)) };
+          }),
+        }));
+      }
+      setSaveState('dirty');
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    clearLongPress();
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) pinchRef.current = null;
+    if (dragRef.current && dragRef.current.type !== 'pan' && undoSnapshotRef.current) {
+      const snap = undoSnapshotRef.current;
+      setUndoStack((s) => [...s.slice(-(MAX_UNDO - 1)), snap]);
+      setRedoStack([]);
+    }
+    undoSnapshotRef.current = null;
+    dragRef.current = null;
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    setZoom((z) => Number(Math.max(0.5, Math.min(5, z * factor)).toFixed(2)));
+  };
+
+  // Layer actions
+  const addBarrelPreset = (preset: 'standard' | 'sniper' | 'flared' | 'drone' | 'twin_rail' | 'auto' | 'heal' | 'gatling') => {
+    if (tank.barrels.length >= 24) {
+      flashNote('Maximum 24 barrels reached');
+      return;
+    }
+    const id = genId('b');
+    const cfgMap: Record<typeof preset, Partial<BarrelConfig>> = {
+      standard: { label: 'Cannon', shape: 'rect', length: 44, width: 18 },
+      sniper: { label: 'Sniper Barrel', shape: 'rect', length: 62, width: 16, bulletSpeed: 820, reloadTime: 0.65, damageMultiplier: 1.5 },
+      flared: { label: 'Scatter Tube', shape: 'flared', length: 42, width: 24, spread: 0.25 },
+      drone: { label: 'Drone Bay', shape: 'drone_spawner', length: 34, width: 24, projectileType: 'drone', weaponBehavior: 'homing', maxDrones: 3, autoFire: true },
+      twin_rail: { label: 'Rail Cannon', shape: 'twin_rail', length: 50, width: 18, burstCount: 2 },
+      auto: { label: 'Auto Turret', shape: 'auto_turret', length: 32, width: 14, isAutoTurret: true, autoFire: true },
+      heal: { label: 'Heal Nozzle', shape: 'rounded', length: 44, width: 18, isHealing: true, color: '#86efac', bulletColor: '#22c55e' },
+      gatling: { label: 'Gatling', shape: 'gatling', length: 48, width: 22, reloadTime: 0.16, damageMultiplier: 0.5 },
+    };
+    const nextB = makeDefaultBarrel(id, cfgMap[preset]);
+    commitTank((prev) => ({ ...prev, barrels: [...prev.barrels, nextB] }));
+    setSelection({ kind: 'barrel', id });
+  };
+
+  const addDecoShape = (shape: DecorativeShape) => {
+    if ((tank.decorativeParts?.length ?? 0) >= 48) {
+      flashNote('Maximum 48 decorative parts reached');
+      return;
+    }
+    const part = makeDefaultDecoPart(shape);
+    commitTank((prev) => ({ ...prev, decorativeParts: [...(prev.decorativeParts ?? []), part] }));
+    setSelection({ kind: 'deco', id: part.id });
+  };
+
+  const addLayerGroup = () => {
+    const grp: LayerGroup = {
+      id: genId('grp'),
+      name: `Group ${(tank.layerGroups?.length ?? 0) + 1}`,
+      collapsed: false,
+      visible: true,
+      order: tank.layerGroups?.length ?? 0,
+    };
+    commitTank((prev) => ({ ...prev, layerGroups: [...(prev.layerGroups ?? []), grp] }));
+  };
+
+  const moveBarrelOrder = (id: string, dir: -1 | 1) => {
+    commitTank((prev) => {
+      const idx = prev.barrels.findIndex((b) => b.id === id);
+      const nextIdx = idx + dir;
+      if (idx === -1 || nextIdx < 0 || nextIdx >= prev.barrels.length) return prev;
+      const arr = [...prev.barrels];
+      const [item] = arr.splice(idx, 1);
+      arr.splice(nextIdx, 0, item);
+      return { ...prev, barrels: arr };
+    });
+  };
+
+  const duplicateSelection = (sel: { kind: 'barrel' | 'deco'; id: string }) => {
+    if (sel.kind === 'barrel') {
+      const src = tank.barrels.find((b) => b.id === sel.id);
+      if (!src || tank.barrels.length >= 24) return;
+      const copy: BarrelConfig = { ...structuredClone(src), id: genId('b'), angleOffset: src.angleOffset + Math.PI / 6 };
+      commitTank((prev) => ({ ...prev, barrels: [...prev.barrels, copy] }));
+      setSelection({ kind: 'barrel', id: copy.id });
+    } else {
+      const src = tank.decorativeParts?.find((d) => d.id === sel.id);
+      if (!src) return;
+      const copy: DecorativePart = { ...structuredClone(src), id: genId('dec'), offsetX: src.offsetX + 8, offsetY: src.offsetY + 8 };
+      commitTank((prev) => ({ ...prev, decorativeParts: [...(prev.decorativeParts ?? []), copy] }));
+      setSelection({ kind: 'deco', id: copy.id });
+    }
+  };
+
+  const deleteSelection = (sel: { kind: 'barrel' | 'deco'; id: string }) => {
+    if (sel.kind === 'barrel') {
+      if (tank.barrels.length <= 1) {
+        flashNote('Tank must keep at least 1 barrel');
+        return;
+      }
+      commitTank((prev) => ({ ...prev, barrels: prev.barrels.filter((b) => b.id !== sel.id) }));
+      setSelection({ kind: 'body' });
+    } else {
+      commitTank((prev) => ({ ...prev, decorativeParts: (prev.decorativeParts ?? []).filter((d) => d.id !== sel.id) }));
+      setSelection({ kind: 'body' });
+    }
+  };
+
+  const selectedBarrel = selection?.kind === 'barrel' ? tank.barrels.find((b) => b.id === selection.id) ?? null : null;
+  const selectedDeco = selection?.kind === 'deco' ? tank.decorativeParts?.find((d) => d.id === selection.id) ?? null : null;
 
   const updateBarrel = (patch: Partial<BarrelConfig>) => {
     if (!selectedBarrel) return;
-    setDraft((prev) => ({
+    commitTank((prev) => ({
       ...prev,
       barrels: prev.barrels.map((b) => (b.id === selectedBarrel.id ? { ...b, ...patch } : b)),
-    }));
+    }), false);
   };
 
-  const addBarrel = () => {
-    if (draft.barrels.length >= 24) {
-      showMsg('err', 'Max 24 barrels.');
-      return;
-    }
-    const id = `b_${Date.now().toString(36)}_${draft.barrels.length}`;
-    const newBarrel = makeDefaultBarrel(id, {
-      angleOffset: (draft.barrels.length * Math.PI) / 4,
-      length: 42,
-      width: 16,
-    });
-    setDraft((prev) => ({ ...prev, barrels: [...prev.barrels, newBarrel] }));
-    setSelectedBarrelId(id);
-  };
-
-  const duplicateBarrel = () => {
-    if (!selectedBarrel || draft.barrels.length >= 24) return;
-    const id = `b_${Date.now().toString(36)}`;
-    const copy: BarrelConfig = {
-      ...selectedBarrel,
-      id,
-      angleOffset: selectedBarrel.angleOffset + Math.PI / 6,
-    };
-    setDraft((prev) => ({ ...prev, barrels: [...prev.barrels, copy] }));
-    setSelectedBarrelId(id);
-  };
-
-  const mirrorSelectedBarrel = () => {
-    if (!selectedBarrel || draft.barrels.length >= 24) {
-      showMsg('err', 'Max 24 barrels.');
-      return;
-    }
-    const id = `b_${Date.now().toString(36)}_m`;
-    const mirrored: BarrelConfig = {
-      ...selectedBarrel,
-      id,
-      angleOffset: -selectedBarrel.angleOffset,
-      offsetY: -selectedBarrel.offsetY,
-    };
-    setDraft((prev) => ({ ...prev, barrels: [...prev.barrels, mirrored] }));
-    setSelectedBarrelId(id);
-    showMsg('ok', 'Added mirrored barrel.');
-  };
-
-  const applyRadialRing = (count: number) => {
-    if (!selectedBarrel) return;
-    if (count > 24) return;
-    const ts = Date.now().toString(36);
-    const ring: BarrelConfig[] = Array.from({ length: count }, (_, i) => ({
-      ...selectedBarrel,
-      id: `b_${ts}_r${i}`,
-      angleOffset: selectedBarrel.angleOffset + (i * Math.PI * 2) / count,
-      delay: i % 2 === 0 ? selectedBarrel.delay : (selectedBarrel.delay + 0.5) % 1,
-    }));
-    setDraft((prev) => ({ ...prev, barrels: ring }));
-    setSelectedBarrelId(ring[0].id);
-    showMsg('ok', `Created ${count}-barrel ring.`);
-  };
-
-  const moveBarrelLayer = (idx: number, dir: -1 | 1) => {
-    const nextIdx = idx + dir;
-    if (nextIdx < 0 || nextIdx >= draft.barrels.length) return;
-    setDraft((prev) => {
-      const next = [...prev.barrels];
-      const [moved] = next.splice(idx, 1);
-      next.splice(nextIdx, 0, moved);
-      return { ...prev, barrels: next };
-    });
-  };
-
-  const removeBarrel = (id: string) => {
-    if (draft.barrels.length <= 1) {
-      showMsg('err', 'At least 1 barrel is required.');
-      return;
-    }
-    const remaining = draft.barrels.filter((b) => b.id !== id);
-    setDraft((prev) => ({ ...prev, barrels: remaining }));
-    if (selectedBarrelId === id) {
-      setSelectedBarrelId(remaining[0].id);
-    }
-  };
-
-  const applyStarterPreset = (preset: PresetId) => {
-    const barrels = createPresetBarrels(preset);
-    setDraft((prev) => ({ ...prev, barrels }));
-    setSelectedBarrelId(barrels[0].id);
-    previewShotsRef.current = [];
-    showMsg('ok', `Loaded ${preset} barrel layout.`);
-  };
-
-  const handleSaveTank = () => {
-    const check = validateAndSanitizeTankConfig(draft);
-    if (!check.valid || !check.config) {
-      showMsg('err', check.error || 'Invalid tank settings.');
-      return;
-    }
-    const clean = check.config;
-    onUpdateSave((prev) => {
-      const exists = prev.customTanks.some((t) => t.id === clean.id);
-      const nextList = exists
-        ? prev.customTanks.map((t) => (t.id === clean.id ? clean : t))
-        : [clean, ...prev.customTanks];
-      return {
-        ...prev,
-        customTanks: nextList,
-        selectedTankId: clean.id,
-      };
-    });
-    setDraft(clean);
-    showMsg('ok', `Saved "${clean.name}".`);
-  };
-
-  const handleDuplicateTank = () => {
-    const copy: TankClassConfig = {
-      ...structuredClone(draft),
-      id: `custom_${Date.now()}`,
-      name: `${draft.name} Copy`.slice(0, 32),
-      createdAt: Date.now(),
-    };
-    setDraft(copy);
-    showMsg('ok', 'Duplicated tank.');
-  };
-
-  const handleDeleteSaved = (id: string) => {
-    onUpdateSave((prev) => ({
+  const updateDeco = (patch: Partial<DecorativePart>) => {
+    if (!selectedDeco) return;
+    commitTank((prev) => ({
       ...prev,
-      customTanks: prev.customTanks.filter((t) => t.id !== id),
-      selectedTankId: prev.selectedTankId === id ? 'tank' : prev.selectedTankId,
-    }));
-    showMsg('ok', 'Tank deleted.');
+      decorativeParts: (prev.decorativeParts ?? []).map((d) => (d.id === selectedDeco.id ? { ...d, ...patch } : d)),
+    }), false);
   };
 
-  const handleExportJson = () => {
-    const json = JSON.stringify(draft, null, 2);
-    setJsonInput(json);
-    setActiveTab('json');
-    navigator.clipboard?.writeText(json).catch(() => {});
-    showMsg('ok', 'Exported JSON.');
+  const toggleSection = (key: string) => setOpenSections((p) => ({ ...p, [key]: !p[key] }));
+
+  const handleExportSingleTank = () => {
+    const blob = new Blob([JSON.stringify(tank, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${tank.name.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'tank'}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
-  const handleImportJson = () => {
-    try {
-      const parsed = JSON.parse(jsonInput);
-      const res = validateAndSanitizeTankConfig(parsed);
-      if (!res.valid || !res.config) {
-        showMsg('err', res.error || 'Invalid JSON.');
-        return;
+  const handleImportSingleTank = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const check = validateAndSanitizeTankConfig(JSON.parse(String(reader.result ?? '')));
+        if (!check.valid || !check.config) {
+          flashNote(check.error || 'Invalid tank JSON');
+          return;
+        }
+        commitTank(() => check.config!);
+        setSelection(check.config.barrels[0] ? { kind: 'barrel', id: check.config.barrels[0].id } : { kind: 'body' });
+        flashNote(`Imported "${check.config.name}"`);
+      } catch {
+        flashNote('Could not parse JSON');
       }
-      setDraft(res.config);
-      setSelectedBarrelId(res.config.barrels[0]?.id ?? '');
-      showMsg('ok', `Imported "${res.config.name}".`);
-    } catch {
-      showMsg('err', 'Invalid JSON format.');
-    }
+    };
+    reader.readAsText(file);
   };
 
-  const isSummonerProjectile =
-    selectedBarrel?.projectileType === 'drone' ||
-    selectedBarrel?.projectileType === 'minion' ||
-    selectedBarrel?.projectileType === 'swarm';
+  const allLinkCandidates = useMemo(() => {
+    const custom = (activePack?.tanks ?? []).filter((t) => t.id !== tank.id).map((t) => ({ id: t.id, label: `[Custom] ${t.name} (Lv ${t.unlockLevel})` }));
+    const stock = ALL_TANK_LIST.map((t) => ({ id: t.id, label: `[Stock] ${t.name} (Lv ${t.unlockLevel})` }));
+    return [...custom, ...stock];
+  }, [activePack, tank.id]);
 
   return (
-    <div className="min-h-screen w-full bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Top Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-        <div className="flex items-center gap-3">
+    <div className="fixed inset-0 flex flex-col bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden select-none">
+      {/* TOP TOOLBAR */}
+      <header className="shrink-0 h-14 px-2 sm:px-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 overflow-x-auto">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onBack}
-            className="h-9 px-3 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-sm font-semibold flex items-center gap-1.5 border border-slate-200 dark:border-slate-700"
+            className="min-w-[40px] min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center"
+            title="Back to Menu"
+            aria-label="Back to Menu"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>Menu</span>
           </button>
-          <h1 className="font-display text-xl font-bold">Tank Editor</h1>
+          <button
+            type="button"
+            onClick={() => setLeftOpen((v) => !v)}
+            className={`min-w-[40px] min-h-[40px] rounded-lg border flex items-center justify-center ${
+              leftOpen ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-400' : 'border-slate-200 dark:border-slate-700'
+            }`}
+            title="Toggle Layers Sidebar"
+            aria-label="Toggle Layers Sidebar"
+          >
+            <PanelLeft className="w-4 h-4" />
+          </button>
+          <div className="hidden sm:flex flex-col leading-tight px-1">
+            <span className="text-xs font-bold">Tank Editor</span>
+            <button
+              type="button"
+              onClick={() => {
+                setPackModalTab('packs');
+                setPackModalOpen(true);
+              }}
+              className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline flex items-center gap-1 text-left"
+            >
+              <Package className="w-3 h-3" />
+              {activePack?.name ?? 'Default Pack'}
+            </button>
+          </div>
+          <input
+            type="text"
+            value={tank.name}
+            onChange={(e) => commitTank((p) => ({ ...p, name: e.target.value }), false)}
+            className="w-28 sm:w-40 min-h-[38px] px-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-bold"
+            maxLength={32}
+            aria-label="Selected Tank Name"
+          />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {feedback && (
-            <span
-              className={`text-xs font-semibold px-3 py-1.5 rounded-lg ${
-                feedback.type === 'ok'
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-              }`}
-            >
-              {feedback.text}
-            </span>
-          )}
+        {/* Center Undo/Redo & Zoom */}
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={handleSaveTank}
-            className="h-9 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white text-sm font-bold flex items-center gap-1.5"
+            disabled={undoStack.length === 0}
+            onClick={handleUndo}
+            className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-35 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo"
           >
-            <Save className="w-4 h-4" />
-            <span>Save & Select</span>
+            <Undo2 className="w-4 h-4" />
           </button>
           <button
             type="button"
-            data-testid="test-tank-btn"
-            onClick={() => {
-              const check = validateAndSanitizeTankConfig(draft);
-              if (check.valid && check.config) {
-                setDraft(check.config);
-                onTestTank(check.config);
-              } else {
-                showMsg('err', check.error || 'Fix tank errors before testing.');
-              }
-            }}
-            className="h-9 px-4 rounded-lg bg-sky-500 hover:bg-sky-400 text-white text-sm font-bold flex items-center gap-1.5"
+            disabled={redoStack.length === 0}
+            onClick={handleRedo}
+            className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-35 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
+            title="Redo (Ctrl+Y)"
+            aria-label="Redo"
           >
-            <Play className="w-4 h-4 fill-current" />
-            <span>Test Tank</span>
+            <Redo2 className="w-4 h-4" />
+          </button>
+
+          <div className="w-px h-6 bg-slate-200 dark:bg-slate-700 mx-1 hidden sm:block" />
+
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Number(Math.max(0.5, z / 1.2).toFixed(2)))}
+            className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Zoom Out"
+          >
+            <ZoomOut className="w-4 h-4" />
+          </button>
+          <span className="text-[11px] font-mono tabular-nums font-semibold w-11 text-center">
+            {Math.round(zoom * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Number(Math.min(5, z * 1.2).toFixed(2)))}
+            className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Zoom In"
+          >
+            <ZoomIn className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleFitToScreen}
+            className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
+            title="Fit to Screen"
+            aria-label="Fit to Screen"
+          >
+            <Maximize2 className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Right Save/Storage/Test/Close */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="hidden xl:flex flex-col items-end leading-tight mr-1">
+            <span className={`text-[10px] font-bold uppercase ${saveState === 'saved' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+              {saveState === 'saved' ? 'Saved' : 'Unsaved'}
+            </span>
+            <span className="text-[10px] font-mono tabular-nums text-slate-500">
+              {formatBytes(storageBytes)} ({storagePct}%)
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => handleSaveToPack()}
+            className="min-h-[38px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5"
+          >
+            <Save className="w-4 h-4" /> <span className="hidden sm:inline">Save</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              handleSaveToPack();
+              onTestTank(tank);
+            }}
+            className="min-h-[38px] px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center gap-1.5"
+          >
+            <Play className="w-4 h-4" /> <span className="hidden sm:inline">Test</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setRightOpen((v) => !v)}
+            className={`min-w-[40px] min-h-[40px] rounded-lg border flex items-center justify-center ${
+              rightOpen ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-400' : 'border-slate-200 dark:border-slate-700'
+            }`}
+            title="Toggle Properties Sidebar"
+            aria-label="Toggle Properties Sidebar"
+          >
+            <PanelRight className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center hidden md:flex"
+            title="Close Editor"
+            aria-label="Close Editor"
+          >
+            <X className="w-4 h-4" />
           </button>
         </div>
       </header>
 
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 p-4 sm:p-6 max-w-7xl w-full mx-auto">
-        {/* Left: Preview + Presets + Barrels + Saved Tanks */}
-        <div className="lg:col-span-5 flex flex-col gap-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 flex flex-col items-center gap-3">
-            <div className="w-full flex flex-wrap items-center justify-between gap-1.5 text-xs">
-              <span className="font-semibold text-slate-600 dark:text-slate-300">Live Preview</span>
-              <div className="flex flex-wrap items-center gap-1">
+      {/* Main 3-pane Workspace */}
+      <div className="relative flex-1 flex min-h-0 overflow-hidden">
+        {/* LEFT SIDEBAR — LAYERS & ASSET LIBRARY */}
+        {leftOpen && (
+          <aside className="absolute inset-y-0 left-0 z-30 w-72 md:static md:w-64 lg:w-72 shrink-0 flex flex-col bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shadow-xl md:shadow-none">
+            <div className="flex items-center justify-between px-2 py-2 border-b border-slate-200 dark:border-slate-800 gap-1">
+              <div className="flex items-center gap-1 flex-1">
                 <button
                   type="button"
-                  onClick={() => setLiveFirePreview((v) => !v)}
-                  className={`px-2 py-1 rounded-md font-semibold flex items-center gap-1 ${
-                    liveFirePreview
-                      ? 'bg-emerald-500 text-white'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  onClick={() => setLeftTab('layers')}
+                  className={`flex-1 min-h-[38px] rounded-lg text-xs font-bold flex items-center justify-center gap-1 ${
+                    leftTab === 'layers' ? 'bg-sky-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  <Sparkles className="w-3 h-3" />
-                  <span>Live Fire</span>
+                  <Layers className="w-3.5 h-3.5" /> Layers
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSpinPreview((s) => !s)}
-                  className={`px-2 py-1 rounded-md font-semibold flex items-center gap-1 ${
-                    spinPreview
-                      ? 'bg-sky-500 text-white'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  onClick={() => setLeftTab('library')}
+                  className={`flex-1 min-h-[38px] rounded-lg text-xs font-bold flex items-center justify-center gap-1 ${
+                    leftTab === 'library' ? 'bg-sky-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  <RotateCw className="w-3 h-3" />
-                  <span>Spin</span>
-                </button>
-                <button
-                  type="button"
-                  aria-label="Toggle Grid"
-                  onClick={() => setShowGrid((g) => !g)}
-                  className={`px-2 py-1 rounded-md font-semibold flex items-center gap-1 ${
-                    showGrid
-                      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/40'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
-                  }`}
-                >
-                  <Grid3x3 className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Toggle Symmetry Guides"
-                  onClick={() => setShowSymmetry((g) => !g)}
-                  className={`px-2 py-1 rounded-md font-semibold flex items-center gap-1 ${
-                    showSymmetry
-                      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/40'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
-                  }`}
-                >
-                  <Crosshair className="w-3 h-3" />
+                  <Sparkles className="w-3.5 h-3.5" /> Library
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={() => setLeftOpen(false)}
+                className="min-w-[38px] min-h-[38px] rounded-lg md:hidden flex items-center justify-center border border-slate-200 dark:border-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
-            <canvas
-              ref={canvasRef}
-              width={360}
-              height={240}
-              className="w-full h-[220px] rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
-            />
-
-            <div className="w-full grid grid-cols-2 gap-3 text-xs text-slate-500 dark:text-slate-400">
-              <div className="flex items-center gap-2">
-                <span>Angle</span>
-                <input
-                  type="range"
-                  min={-180}
-                  max={180}
-                  value={Math.round(((previewAngle * 180) / Math.PI) % 360)}
-                  onChange={(e) => {
-                    setSpinPreview(false);
-                    setPreviewAngle((Number(e.target.value) * Math.PI) / 180);
-                  }}
-                  className="flex-1 accent-sky-500"
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <span>Zoom {previewZoom.toFixed(1)}x</span>
-                <input
-                  type="range"
-                  min={0.7}
-                  max={1.6}
-                  step={0.1}
-                  value={previewZoom}
-                  onChange={(e) => setPreviewZoom(Number(e.target.value))}
-                  className="flex-1 accent-sky-500"
-                />
-              </div>
-            </div>
-
-            {/* Quick Starter Presets */}
-            <div className="w-full pt-2 border-t border-slate-200 dark:border-slate-800">
-              <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
-                Starter Presets
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {STARTER_PRESETS.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => applyStarterPreset(p.id)}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-sky-500 hover:text-white text-[11px] font-semibold transition-colors"
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* Barrel List & Symmetry Tools */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-display font-bold text-sm">
-                Barrels ({draft.barrels.length}/24)
-              </h2>
-              <div className="flex flex-wrap items-center gap-1">
-                <button
-                  type="button"
-                  onClick={addBarrel}
-                  className="px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-white text-xs font-bold flex items-center gap-1"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={duplicateBarrel}
-                  className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold flex items-center gap-1"
-                >
-                  <Copy className="w-3 h-3" />
-                  <span>Copy</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={mirrorSelectedBarrel}
-                  title="Add mirrored copy across center axis"
-                  className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold flex items-center gap-1"
-                >
-                  <FlipHorizontal2 className="w-3 h-3" />
-                  <span>Mirror</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-1.5 text-[11px] bg-slate-50 dark:bg-slate-950/75 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800">
-              <span className="font-semibold text-slate-600 dark:text-slate-400 flex items-center gap-1">
-                <Orbit className="w-3 h-3 text-sky-500" />
-                Radial Ring:
-              </span>
-              <div className="flex items-center gap-1">
-                {[4, 6, 8].map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    onClick={() => applyRadialRing(n)}
-                    className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-sky-500 font-mono font-bold"
-                  >
-                    x{n}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="max-h-44 overflow-y-auto flex flex-col gap-1.5">
-              {draft.barrels.map((b, idx) => {
-                const active = b.id === selectedBarrel?.id;
-                const deg = Math.round((b.angleOffset * 180) / Math.PI);
-                return (
-                  <div
-                    key={b.id}
-                    className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg border ${
-                      active
-                        ? 'bg-sky-500/12 border-sky-500'
-                        : 'bg-slate-50 dark:bg-slate-950/70 border-slate-200 dark:border-slate-800'
-                    }`}
-                  >
+            <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+              {leftTab === 'layers' ? (
+                <>
+                  {/* Quick Pack & Tank Switcher */}
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={activePack?.tanks.some((t) => t.id === tank.id) ? tank.id : ''}
+                      onChange={(e) => {
+                        const found = activePack?.tanks.find((t) => t.id === e.target.value);
+                        if (found) {
+                          setTank(structuredClone(found));
+                          setSelection(found.barrels[0] ? { kind: 'barrel', id: found.barrels[0].id } : { kind: 'body' });
+                          setUndoStack([]);
+                          setRedoStack([]);
+                          setSaveState('saved');
+                        }
+                      }}
+                      className="flex-1 min-h-[38px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-semibold truncate"
+                    >
+                      <option value="">(Draft) {tank.name}</option>
+                      {(activePack?.tanks ?? []).map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name} (Lv {t.unlockLevel})
+                        </option>
+                      ))}
+                    </select>
                     <button
                       type="button"
-                      onClick={() => setSelectedBarrelId(b.id)}
-                      className="flex-1 text-left text-xs font-semibold truncate"
+                      onClick={() => {
+                        const fresh = makeDefaultCustomTank(activePack?.id);
+                        setTank(fresh);
+                        setSelection({ kind: 'barrel', id: fresh.barrels[0].id });
+                        setSaveState('dirty');
+                      }}
+                      className="min-w-[38px] min-h-[38px] rounded-lg bg-sky-600 text-white flex items-center justify-center"
+                      title="New Tank"
                     >
-                      #{idx + 1} · {b.shape} · {b.projectileType} · {deg}°
+                      <Plus className="w-4 h-4" />
                     </button>
                     <button
                       type="button"
-                      aria-label={`Move barrel ${idx + 1} up`}
-                      disabled={idx === 0}
-                      onClick={() => moveBarrelLayer(idx, -1)}
-                      className="text-slate-400 hover:text-sky-500 disabled:opacity-30 p-0.5"
+                      onClick={() => {
+                        setPackModalTab('packs');
+                        setPackModalOpen(true);
+                      }}
+                      className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center"
+                      title="Manage Packs"
                     >
-                      <ArrowUp className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Move barrel ${idx + 1} down`}
-                      disabled={idx === draft.barrels.length - 1}
-                      onClick={() => moveBarrelLayer(idx, 1)}
-                      className="text-slate-400 hover:text-sky-500 disabled:opacity-30 p-0.5"
-                    >
-                      <ArrowDown className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Remove barrel ${idx + 1}`}
-                      onClick={() => removeBarrel(b.id)}
-                      className="text-slate-400 hover:text-rose-500 p-0.5"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Package className="w-4 h-4" />
                     </button>
                   </div>
-                );
-              })}
+
+                  {/* Body Layer */}
+                  <div
+                    onClick={() => setSelection({ kind: 'body' })}
+                    className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border cursor-pointer text-xs font-semibold ${
+                      selection?.kind === 'body'
+                        ? 'border-sky-500 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                        : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <span className="truncate">{tank.bodyLabel || 'Hull Body'}</span>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          commitTank((p) => ({ ...p, bodyVisible: p.bodyVisible === false }));
+                        }}
+                        className="w-7 h-7 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700"
+                      >
+                        {tank.bodyVisible === false ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          commitTank((p) => ({ ...p, bodyLocked: !p.bodyLocked }));
+                        }}
+                        className="w-7 h-7 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700"
+                      >
+                        {tank.bodyLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5 opacity-50" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Groups Header */}
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Barrels ({tank.barrels.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => addBarrelPreset('standard')}
+                      className="text-[11px] font-bold text-sky-600 dark:text-sky-400 flex items-center gap-0.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    {tank.barrels.map((b, idx) => {
+                      const isSel = selection?.kind === 'barrel' && selection.id === b.id;
+                      const label = b.label || `Barrel ${idx + 1}`;
+                      return (
+                        <div
+                          key={b.id}
+                          onClick={() => setSelection({ kind: 'barrel', id: b.id })}
+                          onDoubleClick={() => {
+                            setRenamingKey(`barrel:${b.id}`);
+                            setRenameVal(label);
+                          }}
+                          className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border cursor-pointer text-xs ${
+                            isSel
+                              ? 'border-sky-500 bg-sky-500/12 text-sky-700 dark:text-sky-300 font-semibold'
+                              : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          {renamingKey === `barrel:${b.id}` ? (
+                            <input
+                              type="text"
+                              value={renameVal}
+                              autoFocus
+                              onChange={(e) => setRenameVal(e.target.value)}
+                              onBlur={() => {
+                                commitTank((p) => ({
+                                  ...p,
+                                  barrels: p.barrels.map((x) => (x.id === b.id ? { ...x, label: renameVal.trim() || x.label } : x)),
+                                }));
+                                setRenamingKey(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                              }}
+                              className="flex-1 min-w-0 px-1 py-0.5 rounded bg-white dark:bg-slate-950 border border-sky-500 text-xs"
+                            />
+                          ) : (
+                            <span className="truncate flex-1">{label}</span>
+                          )}
+                          <div className="flex items-center shrink-0">
+                            <button type="button" onClick={(e) => { e.stopPropagation(); moveBarrelOrder(b.id, -1); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700" title="Move Up"><ArrowUp className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); moveBarrelOrder(b.id, 1); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700" title="Move Down"><ArrowDown className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); commitTank((p) => ({ ...p, barrels: p.barrels.map((x) => (x.id === b.id ? { ...x, visible: x.visible === false } : x)) })); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700">{b.visible === false ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}</button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); commitTank((p) => ({ ...p, barrels: p.barrels.map((x) => (x.id === b.id ? { ...x, locked: !x.locked } : x)) })); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700">{b.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3 opacity-45" />}</button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); duplicateSelection({ kind: 'barrel', id: b.id }); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700" title="Duplicate"><Copy className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); deleteSelection({ kind: 'barrel', id: b.id }); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-red-100 dark:hover:bg-red-950 text-red-500" title="Delete"><Trash2 className="w-3 h-3" /></button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Decorative Parts */}
+                  <div className="flex items-center justify-between pt-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Decorative ({tank.decorativeParts?.length ?? 0})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => addDecoShape('ring')}
+                      className="text-[11px] font-bold text-purple-600 dark:text-purple-400 flex items-center gap-0.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    {(tank.decorativeParts ?? []).map((d) => {
+                      const isSel = selection?.kind === 'deco' && selection.id === d.id;
+                      return (
+                        <div
+                          key={d.id}
+                          onClick={() => setSelection({ kind: 'deco', id: d.id })}
+                          className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border cursor-pointer text-xs ${
+                            isSel
+                              ? 'border-purple-500 bg-purple-500/12 text-purple-700 dark:text-purple-300 font-semibold'
+                              : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <span className="truncate flex-1">{d.name}</span>
+                          <div className="flex items-center shrink-0">
+                            <button type="button" onClick={(e) => { e.stopPropagation(); commitTank((p) => ({ ...p, decorativeParts: (p.decorativeParts ?? []).map((x) => (x.id === d.id ? { ...x, zIndex: x.zIndex + 1 } : x)) })); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700" title="Bring Forward"><ArrowUp className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); commitTank((p) => ({ ...p, decorativeParts: (p.decorativeParts ?? []).map((x) => (x.id === d.id ? { ...x, zIndex: x.zIndex - 1 } : x)) })); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700" title="Send Back"><ArrowDown className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); commitTank((p) => ({ ...p, decorativeParts: (p.decorativeParts ?? []).map((x) => (x.id === d.id ? { ...x, visible: x.visible === false } : x)) })); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700">{d.visible === false ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}</button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); duplicateSelection({ kind: 'deco', id: d.id }); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700"><Copy className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); deleteSelection({ kind: 'deco', id: d.id }); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-red-100 dark:hover:bg-red-950 text-red-500"><Trash2 className="w-3 h-3" /></button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Layer Groups */}
+                  <div className="flex items-center justify-between pt-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Groups ({tank.layerGroups?.length ?? 0})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={addLayerGroup}
+                      className="text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-0.5"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" /> New
+                    </button>
+                  </div>
+                  {(tank.layerGroups ?? []).map((g) => (
+                    <div key={g.id} className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+                      <button
+                        type="button"
+                        onClick={() => commitTank((p) => ({ ...p, layerGroups: (p.layerGroups ?? []).map((x) => (x.id === g.id ? { ...x, collapsed: !x.collapsed } : x)) }))}
+                        className="flex items-center gap-1 truncate flex-1 text-left font-semibold"
+                      >
+                        {g.collapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        <span className="truncate">{g.name}</span>
+                      </button>
+                      <div className="flex items-center gap-0.5">
+                        <button type="button" onClick={() => commitTank((p) => ({ ...p, layerGroups: (p.layerGroups ?? []).map((x) => (x.id === g.id ? { ...x, visible: x.visible === false } : x)) }))} className="w-6 h-6 flex items-center justify-center rounded">{g.visible === false ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}</button>
+                        <button type="button" onClick={() => commitTank((p) => ({ ...p, layerGroups: (p.layerGroups ?? []).filter((x) => x.id !== g.id) }))} className="w-6 h-6 flex items-center justify-center rounded text-red-500"><Trash2 className="w-3 h-3" /></button>
+                      </div>
+                    </div>
+                  ))}
+                </>
+              ) : (
+                /* ASSET / LIBRARY */
+                <div className="space-y-3">
+                  <div>
+                    <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">Barrel Presets</h4>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {([
+                        ['standard', 'Cannon'],
+                        ['sniper', 'Sniper'],
+                        ['flared', 'Scatter'],
+                        ['drone', 'Drone Bay'],
+                        ['twin_rail', 'Twin Rail'],
+                        ['auto', 'Auto Turret'],
+                        ['heal', 'Healer'],
+                        ['gatling', 'Gatling'],
+                      ] as const).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => addBarrelPreset(key)}
+                          className="min-h-[42px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 hover:border-sky-500 text-xs font-semibold"
+                        >
+                          + {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">Decorative Shapes</h4>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(['circle', 'rect', 'square', 'triangle', 'pentagon', 'hexagon', 'star', 'diamond', 'ring', 'cross'] as DecorativeShape[]).map((sh) => (
+                        <button
+                          key={sh}
+                          type="button"
+                          onClick={() => addDecoShape(sh)}
+                          className="min-h-[42px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 hover:border-purple-500 text-xs font-semibold capitalize"
+                        >
+                          + {sh}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleExportSingleTank}
+                      className="min-h-[42px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center justify-center gap-1"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Export
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => importRef.current?.click()}
+                      className="min-h-[42px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center justify-center gap-1"
+                    >
+                      <Upload className="w-3.5 h-3.5" /> Import
+                    </button>
+                    <input
+                      ref={importRef}
+                      type="file"
+                      accept=".json"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleImportSingleTank(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
+          </aside>
+        )}
+
+        {/* CENTER — INTERACTIVE EDITING CANVAS */}
+        <main ref={containerRef} className="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-slate-100 dark:bg-slate-950">
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onWheel={handleWheel}
+            className="w-full h-full block touch-none cursor-crosshair"
+          />
+
+          {/* Canvas Overlay Controls */}
+          <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowGrid((v) => !v)}
+              className={`min-h-[38px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1 backdrop-blur-sm ${
+                showGrid
+                  ? 'bg-sky-600/90 text-white border-sky-500'
+                  : 'bg-white/85 dark:bg-slate-900/85 border-slate-300 dark:border-slate-700'
+              }`}
+              title="Toggle Grid"
+            >
+              <Grid3x3 className="w-3.5 h-3.5" /> Grid
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSymmetry((v) => !v)}
+              className={`min-h-[38px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1 backdrop-blur-sm ${
+                showSymmetry
+                  ? 'bg-sky-600/90 text-white border-sky-500'
+                  : 'bg-white/85 dark:bg-slate-900/85 border-slate-300 dark:border-slate-700'
+              }`}
+              title="Toggle Symmetry Guide"
+            >
+              <Crosshair className="w-3.5 h-3.5" /> Guide
+            </button>
           </div>
 
-          {/* Saved Custom Tanks */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display font-bold text-sm">
-                Saved Tanks ({save.customTanks.length})
-              </h2>
+          {/* Live Miniature Preview */}
+          <div className="absolute bottom-2.5 right-2.5 p-1.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 shadow-md pointer-events-none">
+            <canvas ref={miniPreviewRef} width={88} height={88} className="w-[72px] h-[72px] sm:w-[88px] sm:h-[88px] block" />
+          </div>
+
+          {statusNote && (
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-slate-900/90 dark:bg-white/95 text-white dark:text-slate-900 text-xs font-semibold shadow-lg pointer-events-none">
+              {statusNote}
+            </div>
+          )}
+
+          {/* Long-press / Context Menu */}
+          {contextMenu && (
+            <div
+              className="fixed z-50 w-44 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-1 text-xs font-semibold"
+              style={{ left: Math.min(contextMenu.x, window.innerWidth - 190), top: Math.min(contextMenu.y, window.innerHeight - 200) }}
+            >
               <button
                 type="button"
                 onClick={() => {
-                  const fresh = makeDefaultCustomTank();
-                  setDraft(fresh);
-                  setSelectedBarrelId(fresh.barrels[0].id);
+                  duplicateSelection(contextMenu.sel);
+                  setContextMenu(null);
                 }}
-                className="text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                className="w-full min-h-[40px] px-2.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-left flex items-center gap-2"
               >
-                + New Tank
+                <Copy className="w-3.5 h-3.5" /> Duplicate
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelection(contextMenu.sel);
+                  setRightOpen(true);
+                  setContextMenu(null);
+                }}
+                className="w-full min-h-[40px] px-2.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-left flex items-center gap-2"
+              >
+                <Sliders className="w-3.5 h-3.5" /> Properties
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  deleteSelection(contextMenu.sel);
+                  setContextMenu(null);
+                }}
+                className="w-full min-h-[40px] px-2.5 rounded hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400 text-left flex items-center gap-2"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Delete
               </button>
             </div>
-            {save.customTanks.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                No saved tanks yet. Click Save & Select above to keep this tank.
-              </p>
-            ) : (
-              <div className="max-h-44 overflow-y-auto flex flex-col gap-1.5">
-                {save.customTanks.map((ct) => {
-                  const equipped = save.selectedTankId === ct.id;
-                  return (
-                    <div
-                      key={ct.id}
-                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950/75 border border-slate-200 dark:border-slate-800"
-                    >
+          )}
+        </main>
+
+        {/* RIGHT SIDEBAR — PROPERTIES */}
+        {rightOpen && (
+          <aside className="absolute inset-y-0 right-0 z-30 w-80 md:static md:w-72 lg:w-80 shrink-0 flex flex-col bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-xl md:shadow-none">
+            <div className="flex items-center justify-between px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">
+              <span className="text-xs font-bold flex items-center gap-1.5">
+                <Sliders className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                Properties · {selectedBarrel ? 'Barrel' : selectedDeco ? 'Decorative' : 'Tank Body'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setRightOpen(false)}
+                className="min-w-[38px] min-h-[38px] rounded-lg md:hidden flex items-center justify-center border border-slate-200 dark:border-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
+              {/* TRANSFORM SECTION */}
+              {(selectedBarrel || selectedDeco) && (
+                <PropSection title="Transform" open={openSections.transform} onToggle={() => toggleSection('transform')}>
+                  {selectedBarrel && (
+                    <div className="space-y-2">
+                      <NumSlider label="Offset X" value={selectedBarrel.offsetX} min={-40} max={60} step={1} def={0} onChange={(v) => updateBarrel({ offsetX: v })} />
+                      <NumSlider label="Offset Y" value={selectedBarrel.offsetY} min={-50} max={50} step={1} def={0} onChange={(v) => updateBarrel({ offsetY: v })} />
+                      <NumSlider label="Length" value={selectedBarrel.length} min={10} max={95} step={1} def={46} onChange={(v) => updateBarrel({ length: v })} />
+                      <NumSlider label="Width" value={selectedBarrel.width} min={4} max={56} step={1} def={20} onChange={(v) => updateBarrel({ width: v })} />
+                      <NumSlider label="Angle (deg)" value={Math.round((selectedBarrel.angleOffset * 180) / Math.PI)} min={-180} max={180} step={1} def={0} onChange={(v) => updateBarrel({ angleOffset: (v * Math.PI) / 180 })} />
+                    </div>
+                  )}
+                  {selectedDeco && (
+                    <div className="space-y-2">
+                      <NumSlider label="Offset X" value={selectedDeco.offsetX} min={-120} max={120} step={1} def={0} onChange={(v) => updateDeco({ offsetX: v })} />
+                      <NumSlider label="Offset Y" value={selectedDeco.offsetY} min={-120} max={120} step={1} def={0} onChange={(v) => updateDeco({ offsetY: v })} />
+                      <NumSlider label="Width" value={selectedDeco.width} min={4} max={140} step={1} def={26} onChange={(v) => updateDeco({ width: v })} />
+                      <NumSlider label="Height" value={selectedDeco.height} min={4} max={140} step={1} def={26} onChange={(v) => updateDeco({ height: v })} />
+                      <NumSlider label="Rotation (deg)" value={Math.round((selectedDeco.rotation * 180) / Math.PI)} min={-180} max={180} step={1} def={0} onChange={(v) => updateDeco({ rotation: (v * Math.PI) / 180 })} />
+                      <NumSlider label="Layer Order (Z)" value={selectedDeco.zIndex} min={-20} max={20} step={1} def={1} onChange={(v) => updateDeco({ zIndex: v })} />
+                    </div>
+                  )}
+                </PropSection>
+              )}
+
+              {/* APPEARANCE SECTION */}
+              <PropSection title="Appearance" open={openSections.appearance} onToggle={() => toggleSection('appearance')}>
+                {selectedBarrel ? (
+                  <div className="space-y-2">
+                    <label className="block">
+                      <span className="text-[11px] font-semibold text-slate-500">Barrel Shape</span>
+                      <select
+                        value={selectedBarrel.shape}
+                        onChange={(e) => updateBarrel({ shape: e.target.value as BarrelShape })}
+                        className="mt-1 w-full min-h-[38px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                      >
+                        {(['rect', 'trapezoid', 'flared', 'auto_turret', 'drone_spawner', 'twin_rail', 'rounded', 'gatling'] as BarrelShape[]).map((s) => (
+                          <option key={s} value={s}>{s}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500">Barrel Color</span>
+                      <input type="color" value={selectedBarrel.color || '#94a3b8'} onChange={(e) => updateBarrel({ color: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                    </div>
+                    <label className="block">
+                      <span className="text-[11px] font-semibold text-slate-500">Bullet Shape</span>
+                      <select
+                        value={selectedBarrel.bulletShape || 'circle'}
+                        onChange={(e) => updateBarrel({ bulletShape: e.target.value as BulletShape })}
+                        className="mt-1 w-full min-h-[38px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                      >
+                        {(['circle', 'square', 'triangle', 'pentagon', 'star', 'diamond'] as BulletShape[]).map((s) => (
+                          <option key={s} value={s}>{s}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500">Bullet Color</span>
+                      <input type="color" value={selectedBarrel.bulletColor || '#38bdf8'} onChange={(e) => updateBarrel({ bulletColor: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                    </div>
+                  </div>
+                ) : selectedDeco ? (
+                  <div className="space-y-2">
+                    <label className="block">
+                      <span className="text-[11px] font-semibold text-slate-500">Shape</span>
+                      <select
+                        value={selectedDeco.shape}
+                        onChange={(e) => updateDeco({ shape: e.target.value as DecorativeShape })}
+                        className="mt-1 w-full min-h-[38px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                      >
+                        {(['circle', 'rect', 'square', 'triangle', 'pentagon', 'hexagon', 'star', 'diamond', 'ring', 'cross'] as DecorativeShape[]).map((s) => (
+                          <option key={s} value={s}>{s}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500">Fill Color</span>
+                      <input type="color" value={selectedDeco.color || '#cbd5e1'} onChange={(e) => updateDeco({ color: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500">Stroke Color</span>
+                      <input type="color" value={selectedDeco.strokeColor || '#334155'} onChange={(e) => updateDeco({ strokeColor: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                    </div>
+                    <NumSlider label="Stroke Width" value={selectedDeco.strokeWidth ?? 2} min={0} max={10} step={0.5} def={2} onChange={(v) => updateDeco({ strokeWidth: v })} />
+                    <NumSlider label="Opacity" value={selectedDeco.opacity ?? 1} min={0.1} max={1} step={0.05} def={1} onChange={(v) => updateDeco({ opacity: v })} />
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <label className="block">
+                      <span className="text-[11px] font-semibold text-slate-500">Hull Shape</span>
+                      <select
+                        value={tank.bodyShape}
+                        onChange={(e) => commitTank((p) => ({ ...p, bodyShape: e.target.value as BodyShape }))}
+                        className="mt-1 w-full min-h-[38px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                      >
+                        {(['circle', 'square', 'triangle', 'pentagon', 'hexagon', 'star'] as BodyShape[]).map((s) => (
+                          <option key={s} value={s}>{s}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <NumSlider label="Body Size" value={tank.bodySize} min={14} max={42} step={1} def={24} onChange={(v) => commitTank((p) => ({ ...p, bodySize: v }), false)} />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500">Body Color</span>
+                      <input type="color" value={tank.color || TEAM_COLORS[save.selectedColor].fill} onChange={(e) => commitTank((p) => ({ ...p, color: e.target.value }), false)} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                    </div>
+                  </div>
+                )}
+              </PropSection>
+
+              {/* COMBAT & PROJECTILE (PRESERVED) */}
+              {selectedBarrel && (
+                <PropSection title="Combat & Projectile" open={openSections.combat} onToggle={() => toggleSection('combat')}>
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <label className="block">
+                        <span className="text-[10px] font-semibold text-slate-500">Projectile</span>
+                        <select
+                          value={selectedBarrel.projectileType}
+                          onChange={(e) => updateBarrel({ projectileType: e.target.value as ProjectileType })}
+                          className="mt-0.5 w-full min-h-[34px] px-1.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                        >
+                          {(['bullet', 'rocket', 'drone', 'trap', 'minion', 'swarm', 'missile'] as ProjectileType[]).map((pt) => (
+                            <option key={pt} value={pt}>{pt}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block">
+                        <span className="text-[10px] font-semibold text-slate-500">Behavior</span>
+                        <select
+                          value={selectedBarrel.weaponBehavior}
+                          onChange={(e) => updateBarrel({ weaponBehavior: e.target.value as WeaponBehavior })}
+                          className="mt-0.5 w-full min-h-[34px] px-1.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                        >
+                          {(['standard', 'homing', 'split', 'boomer', 'thruster', 'stealth_shot'] as WeaponBehavior[]).map((wb) => (
+                            <option key={wb} value={wb}>{wb}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                    <NumSlider label="Damage Mult" value={selectedBarrel.damageMultiplier} min={0} max={6} step={0.05} def={1} onChange={(v) => updateBarrel({ damageMultiplier: v })} />
+                    <NumSlider label="Reload (s)" value={selectedBarrel.reloadTime} min={0.08} max={5} step={0.02} def={0.42} onChange={(v) => updateBarrel({ reloadTime: v })} />
+                    <NumSlider label="Bullet Speed" value={selectedBarrel.bulletSpeed} min={80} max={1400} step={10} def={540} onChange={(v) => updateBarrel({ bulletSpeed: v })} />
+                    <NumSlider label="Bullet Size" value={selectedBarrel.bulletSize} min={3} max={40} step={0.5} def={9} onChange={(v) => updateBarrel({ bulletSize: v })} />
+                    <NumSlider label="Penetration" value={selectedBarrel.penetration} min={1} max={100} step={1} def={12} onChange={(v) => updateBarrel({ penetration: v })} />
+                    <NumSlider label="Recoil" value={selectedBarrel.recoil} min={0} max={350} step={5} def={30} onChange={(v) => updateBarrel({ recoil: v })} />
+                    <NumSlider label="Spread" value={selectedBarrel.spread} min={0} max={1.5} step={0.01} def={0.04} onChange={(v) => updateBarrel({ spread: v })} />
+                    <NumSlider label="Burst Count" value={selectedBarrel.burstCount} min={1} max={6} step={1} def={1} onChange={(v) => updateBarrel({ burstCount: v })} />
+                    <NumSlider label="Pellets" value={selectedBarrel.projectileCount} min={1} max={8} step={1} def={1} onChange={(v) => updateBarrel({ projectileCount: v })} />
+                    <NumSlider label="Max Drones" value={selectedBarrel.maxDrones ?? 4} min={1} max={20} step={1} def={4} onChange={(v) => updateBarrel({ maxDrones: v })} />
+                    <div className="flex items-center gap-3 pt-1">
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={selectedBarrel.autoFire} onChange={(e) => updateBarrel({ autoFire: e.target.checked })} className="accent-sky-600" />
+                        Auto-fire
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={Boolean(selectedBarrel.isHealing)} onChange={(e) => updateBarrel({ isHealing: e.target.checked })} className="accent-emerald-600" />
+                        Healing
+                      </label>
+                    </div>
+                  </div>
+                </PropSection>
+              )}
+
+              {/* TANK STATS (12 MULTIPLIERS) */}
+              <PropSection title="Tank Stats (12)" open={openSections.stats} onToggle={() => toggleSection('stats')}>
+                <div className="space-y-2">
+                  <NumSlider label="Health Mult" value={tank.healthMultiplier} min={0.5} max={3} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, healthMultiplier: v }), false)} />
+                  <NumSlider label="Regen Mult" value={tank.regenMultiplier} min={0.2} max={3.5} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, regenMultiplier: v }), false)} />
+                  <NumSlider label="Body Damage" value={tank.bodyDamageMultiplier} min={0.5} max={3} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, bodyDamageMultiplier: v }), false)} />
+                  <NumSlider label="Move Speed" value={tank.speedMultiplier} min={0.5} max={2} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, speedMultiplier: v }), false)} />
+                  <NumSlider label="Reload Mult" value={tank.reloadMultiplier ?? 1} min={0.4} max={2.5} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, reloadMultiplier: v }), false)} />
+                  <NumSlider label="Bullet Damage" value={tank.bulletDamageMultiplier ?? 1} min={0.3} max={3} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, bulletDamageMultiplier: v }), false)} />
+                  <NumSlider label="Bullet Speed" value={tank.bulletSpeedMultiplier ?? 1} min={0.4} max={2.5} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, bulletSpeedMultiplier: v }), false)} />
+                  <NumSlider label="Bullet Pen" value={tank.bulletPenetrationMultiplier ?? 1} min={0.4} max={3} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, bulletPenetrationMultiplier: v }), false)} />
+                  <NumSlider label="Bullet Size" value={tank.bulletSizeMultiplier ?? 1} min={0.5} max={2.5} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, bulletSizeMultiplier: v }), false)} />
+                  <NumSlider label="Drone Bonus" value={tank.droneCountBonus ?? 0} min={0} max={12} step={1} def={0} onChange={(v) => commitTank((p) => ({ ...p, droneCountBonus: v }), false)} />
+                  <NumSlider label="Heal Power" value={tank.healingPowerMultiplier ?? 1} min={0.2} max={3.5} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, healingPowerMultiplier: v }), false)} />
+                  <NumSlider label="FOV Mult" value={tank.fovMultiplier} min={0.8} max={1.6} step={0.02} def={1} onChange={(v) => commitTank((p) => ({ ...p, fovMultiplier: v }), false)} />
+                </div>
+              </PropSection>
+
+              {/* ABILITIES */}
+              <PropSection title="Abilities" open={openSections.abilities} onToggle={() => toggleSection('abilities')}>
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(['healing_aura', 'explosion', 'poison', 'homing'] as AbilityType[]).map((ab) => (
                       <button
+                        key={ab}
                         type="button"
                         onClick={() => {
-                          setDraft(structuredClone(ct));
-                          setSelectedBarrelId(ct.barrels[0]?.id ?? '');
+                          const newAb: TankAbilityConfig = {
+                            id: genId('ab'),
+                            type: ab,
+                            enabled: true,
+                            activation: ab === 'healing_aura' ? 'passive' : ab === 'explosion' ? 'active' : 'on_hit',
+                            cooldown: ab === 'explosion' ? 5 : 4,
+                            duration: ab === 'poison' ? 3 : 1,
+                            radius: ab === 'healing_aura' ? 190 : ab === 'explosion' ? 160 : 300,
+                            strength: ab === 'explosion' ? 60 : ab === 'healing_aura' ? 18 : ab === 'poison' ? 14 : 6,
+                          };
+                          commitTank((p) => ({ ...p, abilities: [...(p.abilities ?? []), newAb] }));
                         }}
-                        className="flex-1 text-left text-xs font-semibold truncate"
+                        className="min-h-[34px] px-2 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-semibold capitalize"
                       >
-                        {ct.name} <span className="text-slate-500 dark:text-slate-400">({ct.barrels.length})</span>
+                        + {ab.replace('_', ' ')}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateSave((prev) => ({ ...prev, selectedTankId: ct.id }))
-                        }
-                        className={`px-2 py-1 rounded text-[11px] font-bold ${
-                          equipped
-                            ? 'bg-emerald-500 text-white'
-                            : 'bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700'
-                        }`}
+                    ))}
+                  </div>
+                  {(tank.abilities ?? []).map((ab) => (
+                    <div key={ab.id} className="p-2 rounded border border-slate-200 dark:border-slate-700 space-y-1.5">
+                      <div className="flex items-center justify-between font-bold capitalize">
+                        <span>{ab.type.replace('_', ' ')}</span>
+                        <button type="button" onClick={() => commitTank((p) => ({ ...p, abilities: (p.abilities ?? []).filter((x) => x.id !== ab.id) }))} className="text-red-500">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <select
+                        value={ab.activation}
+                        onChange={(e) => commitTank((p) => ({ ...p, abilities: (p.abilities ?? []).map((x) => (x.id === ab.id ? { ...x, activation: e.target.value as AbilityActivation } : x)) }))}
+                        className="w-full min-h-[32px] px-1.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
                       >
-                        {equipped ? <Check className="w-3 h-3 inline" /> : 'Select'}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete ${ct.name}`}
-                        onClick={() => handleDeleteSaved(ct.id)}
-                        className="text-slate-400 hover:text-rose-500 p-1"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                        {(['active', 'passive', 'on_hit', 'on_death', 'interval'] as AbilityActivation[]).map((act) => (
+                          <option key={act} value={act}>{act}</option>
+                        ))}
+                      </select>
+                      <NumSlider label="Radius" value={ab.radius} min={40} max={480} step={10} def={160} onChange={(v) => commitTank((p) => ({ ...p, abilities: (p.abilities ?? []).map((x) => (x.id === ab.id ? { ...x, radius: v } : x)) }), false)} />
+                      <NumSlider label="Strength" value={ab.strength} min={1} max={200} step={1} def={18} onChange={(v) => commitTank((p) => ({ ...p, abilities: (p.abilities ?? []).map((x) => (x.id === ab.id ? { ...x, strength: v } : x)) }), false)} />
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
+                  ))}
+                </div>
+              </PropSection>
 
-        {/* Right: Tabs */}
-        <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-col gap-4">
-          <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
-            {(
-              [
-                ['barrel', 'Barrels'],
-                ['weapon', 'Bullets & Weapons'],
-                ['body', 'Tank Body'],
-                ['json', 'Import / Export'],
-              ] as const
-            ).map(([tabId, label]) => (
-              <button
-                key={tabId}
-                type="button"
-                onClick={() => setActiveTab(tabId)}
-                className={`flex-1 min-w-[100px] py-2 px-3 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
-                  activeTab === tabId
-                    ? 'bg-sky-500 text-white'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+              {/* PROGRESSION & UPGRADE TREE LINKS */}
+              <PropSection title="Progression & Tree" open={openSections.progression} onToggle={() => toggleSection('progression')}>
+                <div className="space-y-2.5">
+                  <NumSlider label="Unlock Level" value={tank.unlockLevel} min={1} max={HARD_MAX_PLAYER_LEVEL} step={1} def={1} onChange={(v) => commitTank((p) => ({ ...p, unlockLevel: v }), false)} />
+                  <label className="block">
+                    <span className="text-[11px] font-semibold text-slate-500">Tier</span>
+                    <select
+                      value={tank.tier}
+                      onChange={(e) => {
+                        const nextTier = Number(e.target.value);
+                        const match = PROGRESSION_TIERS.find((t) => t.tier === nextTier);
+                        commitTank((p) => ({ ...p, tier: nextTier, unlockLevel: match ? match.unlockLevel : p.unlockLevel }));
+                      }}
+                      className="mt-1 w-full min-h-[36px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                    >
+                      {PROGRESSION_TIERS.map((t) => (
+                        <option key={t.tier} value={t.tier}>{t.label} (Lv {t.unlockLevel})</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer font-semibold">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(tank.isStarter)}
+                      onChange={(e) => {
+                        const nextVal = e.target.checked;
+                        commitTank((p) => ({ ...p, isStarter: nextVal, tier: nextVal ? 0 : p.tier, unlockLevel: nextVal ? 1 : p.unlockLevel }));
+                        if (activePack) {
+                          onUpdateSave((prev) => ({
+                            ...prev,
+                            packs: prev.packs.map((pk) => (pk.id === activePack.id ? toggleStarterTank(pk, tank.id, nextVal) : pk)),
+                          }));
+                        }
+                      }}
+                      className="accent-amber-500"
+                    />
+                    Starter Tank in Pack
+                  </label>
 
-          {activeTab === 'barrel' && selectedBarrel && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <SliderField
-                label="Angle (deg)"
-                value={Math.round((selectedBarrel.angleOffset * 180) / Math.PI)}
-                min={-180}
-                max={180}
-                step={5}
-                onChange={(v) => updateBarrel({ angleOffset: (v * Math.PI) / 180 })}
-              />
-              <SliderField
-                label="Length"
-                value={selectedBarrel.length}
-                min={12}
-                max={92}
-                step={1}
-                onChange={(v) => updateBarrel({ length: v })}
-              />
-              <SliderField
-                label="Width"
-                value={selectedBarrel.width}
-                min={5}
-                max={54}
-                step={1}
-                onChange={(v) => updateBarrel({ width: v })}
-              />
-              <SliderField
-                label="Offset X"
-                value={selectedBarrel.offsetX}
-                min={-30}
-                max={50}
-                step={1}
-                onChange={(v) => updateBarrel({ offsetX: v })}
-              />
-              <SliderField
-                label="Offset Y"
-                value={selectedBarrel.offsetY}
-                min={-40}
-                max={40}
-                step={1}
-                onChange={(v) => updateBarrel({ offsetY: v })}
-              />
-              <SliderField
-                label="Delay"
-                value={selectedBarrel.delay}
-                min={0}
-                max={0.95}
-                step={0.05}
-                onChange={(v) => updateBarrel({ delay: v })}
-              />
+                  {/* Parent links */}
+                  <div>
+                    <span className="text-[11px] font-semibold text-slate-500">Parent Tanks (Upgrades From)</span>
+                    <select
+                      defaultValue=""
+                      onChange={(e) => {
+                        const pid = e.target.value;
+                        if (!pid) return;
+                        commitTank((p) => ({ ...p, parentIds: Array.from(new Set([...p.parentIds, pid])) }));
+                        if (activePack) {
+                          onUpdateSave((prev) => ({
+                            ...prev,
+                            packs: prev.packs.map((pk) => (pk.id === activePack.id ? addUpgradeLink(pk, pid, tank.id) : pk)),
+                          }));
+                        }
+                        e.target.value = '';
+                      }}
+                      className="mt-1 w-full min-h-[36px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                    >
+                      <option value="">+ Add parent tank...</option>
+                      {allLinkCandidates.map((c) => (
+                        <option key={`p_${c.id}`} value={c.id}>{c.label}</option>
+                      ))}
+                    </select>
+                    <div className="flex flex-wrap gap-1 mt-1.5">
+                      {tank.parentIds.map((pid) => (
+                        <button
+                          key={pid}
+                          type="button"
+                          onClick={() => {
+                            commitTank((p) => ({ ...p, parentIds: p.parentIds.filter((x) => x !== pid) }));
+                            if (activePack) {
+                              onUpdateSave((prev) => ({
+                                ...prev,
+                                packs: prev.packs.map((pk) => (pk.id === activePack.id ? removeUpgradeLink(pk, pid, tank.id) : pk)),
+                              }));
+                            }
+                          }}
+                          className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-800 text-[10px] font-semibold flex items-center gap-1"
+                        >
+                          {pid} <X className="w-3 h-3" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Barrel Shape</label>
-                <select
-                  value={selectedBarrel.shape}
-                  onChange={(e) =>
-                    updateBarrel({
-                      shape: e.target.value as BarrelShape,
-                      isAutoTurret: e.target.value === 'auto_turret' ? true : selectedBarrel.isAutoTurret,
-                    })
-                  }
-                  className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="rect">Rectangle</option>
-                  <option value="trapezoid">Trapezoid</option>
-                  <option value="flared">Flared</option>
-                  <option value="twin_rail">Twin Rail</option>
-                  <option value="rounded">Rounded Cannon</option>
-                  <option value="gatling">Gatling</option>
-                  <option value="drone_spawner">Drone Spawner</option>
-                  <option value="auto_turret">Auto-Turret</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Barrel Color</label>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={selectedBarrel.color || '#94a3b8'}
-                    onChange={(e) => updateBarrel({ color: e.target.value })}
-                    className="h-9 w-14 rounded bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 cursor-pointer"
-                  />
+                  {/* Replace Tank shortcut */}
                   <button
                     type="button"
-                    onClick={() => updateBarrel({ color: undefined })}
-                    className="h-9 px-3 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700"
+                    onClick={() => {
+                      handleSaveToPack();
+                      setPackModalTab('replace');
+                      setPackModalOpen(true);
+                    }}
+                    className="w-full min-h-[40px] rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-bold flex items-center justify-center gap-1.5"
                   >
-                    Default
+                    <Replace className="w-4 h-4" /> Replace Tank / Override Stock
                   </button>
                 </div>
-              </div>
-
-              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(selectedBarrel.isAutoTurret || selectedBarrel.shape === 'auto_turret')}
-                  onChange={(e) => updateBarrel({ isAutoTurret: e.target.checked })}
-                  className="accent-sky-500 w-4 h-4"
-                />
-                <span className="font-semibold">Auto-Aim Turret</span>
-              </label>
-
-              {isSummonerProjectile && (
-                <SliderField
-                  label="Max Active Drones"
-                  value={selectedBarrel.maxDrones ?? 4}
-                  min={1}
-                  max={12}
-                  step={1}
-                  onChange={(v) => updateBarrel({ maxDrones: v })}
-                />
-              )}
+              </PropSection>
             </div>
-          )}
-
-          {activeTab === 'weapon' && selectedBarrel && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Projectile Type</label>
-                <select
-                  value={selectedBarrel.projectileType}
-                  onChange={(e) => updateBarrel({ projectileType: e.target.value as ProjectileType })}
-                  className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="bullet">Bullet</option>
-                  <option value="rocket">Rocket</option>
-                  <option value="missile">Missile</option>
-                  <option value="drone">Drone</option>
-                  <option value="trap">Trap</option>
-                  <option value="minion">Minion</option>
-                  <option value="swarm">Swarm</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Behavior</label>
-                <select
-                  value={selectedBarrel.weaponBehavior}
-                  onChange={(e) => updateBarrel({ weaponBehavior: e.target.value as WeaponBehavior })}
-                  className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="standard">Standard</option>
-                  <option value="homing">Homing</option>
-                  <option value="split">Split</option>
-                  <option value="boomer">Boomerang</option>
-                  <option value="thruster">Thruster</option>
-                  <option value="stealth_shot">Invisible Shot</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Bullet Shape</label>
-                <select
-                  value={selectedBarrel.bulletShape ?? ''}
-                  onChange={(e) =>
-                    updateBarrel({
-                      bulletShape: e.target.value ? (e.target.value as BulletShape) : undefined,
-                    })
-                  }
-                  className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="">Default (By Type)</option>
-                  <option value="circle">Circle</option>
-                  <option value="square">Square</option>
-                  <option value="triangle">Triangle</option>
-                  <option value="pentagon">Pentagon</option>
-                  <option value="star">Star</option>
-                  <option value="diamond">Diamond</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Bullet Color</label>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={selectedBarrel.bulletColor || TEAM_COLORS[save.selectedColor].fill}
-                    onChange={(e) => updateBarrel({ bulletColor: e.target.value })}
-                    className="h-9 w-14 rounded bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 cursor-pointer"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => updateBarrel({ bulletColor: undefined })}
-                    className="h-9 px-3 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700"
-                  >
-                    Team Color
-                  </button>
-                </div>
-              </div>
-
-              <SliderField
-                label="Damage"
-                value={selectedBarrel.damageMultiplier}
-                min={0.2}
-                max={4.5}
-                step={0.1}
-                onChange={(v) => updateBarrel({ damageMultiplier: v })}
-              />
-              <SliderField
-                label="Reload (s)"
-                value={selectedBarrel.reloadTime}
-                min={0.1}
-                max={2.5}
-                step={0.05}
-                onChange={(v) => updateBarrel({ reloadTime: v })}
-              />
-              <SliderField
-                label="Bullet Speed"
-                value={selectedBarrel.bulletSpeed}
-                min={140}
-                max={1100}
-                step={20}
-                onChange={(v) => updateBarrel({ bulletSpeed: v })}
-              />
-              <SliderField
-                label="Bullet Size"
-                value={selectedBarrel.bulletSize}
-                min={4}
-                max={34}
-                step={1}
-                onChange={(v) => updateBarrel({ bulletSize: v })}
-              />
-              <SliderField
-                label="Lifespan (s)"
-                value={selectedBarrel.bulletLifespan}
-                min={0.5}
-                max={25}
-                step={0.5}
-                onChange={(v) => updateBarrel({ bulletLifespan: v })}
-              />
-              <SliderField
-                label="Penetration"
-                value={selectedBarrel.penetration}
-                min={2}
-                max={70}
-                step={1}
-                onChange={(v) => updateBarrel({ penetration: v })}
-              />
-              <SliderField
-                label="Bullet Knockback"
-                value={selectedBarrel.bulletKnockback ?? 1}
-                min={0}
-                max={3}
-                step={0.1}
-                onChange={(v) => updateBarrel({ bulletKnockback: v })}
-              />
-              <SliderField
-                label="Bullet Spin (rad/s)"
-                value={selectedBarrel.bulletSpin ?? 0}
-                min={-12}
-                max={12}
-                step={0.5}
-                onChange={(v) => updateBarrel({ bulletSpin: v })}
-              />
-              <SliderField
-                label="Recoil"
-                value={selectedBarrel.recoil}
-                min={0}
-                max={260}
-                step={5}
-                onChange={(v) => updateBarrel({ recoil: v })}
-              />
-              <SliderField
-                label="Spread"
-                value={selectedBarrel.spread}
-                min={0}
-                max={0.8}
-                step={0.02}
-                onChange={(v) => updateBarrel({ spread: v })}
-              />
-              <SliderField
-                label="Shots"
-                value={selectedBarrel.projectileCount}
-                min={1}
-                max={6}
-                step={1}
-                onChange={(v) => updateBarrel({ projectileCount: v })}
-              />
-              <SliderField
-                label="Burst"
-                value={selectedBarrel.burstCount}
-                min={1}
-                max={5}
-                step={1}
-                onChange={(v) => updateBarrel({ burstCount: v })}
-              />
-
-              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={selectedBarrel.autoFire}
-                  onChange={(e) => updateBarrel({ autoFire: e.target.checked })}
-                  className="accent-sky-500 w-4 h-4"
-                />
-                <span className="font-semibold">Auto-Fire Barrel</span>
-              </label>
-
-              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(selectedBarrel.bulletTrail)}
-                  onChange={(e) => updateBarrel({ bulletTrail: e.target.checked })}
-                  className="accent-sky-500 w-4 h-4"
-                />
-                <span className="font-semibold">Bullet Trail</span>
-              </label>
-            </div>
-          )}
-
-          {activeTab === 'body' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Name:</label>
-                <input
-                  type="text"
-                  maxLength={32}
-                  value={draft.name}
-                  onChange={(e) => setDraft((p) => ({ ...p, name: e.target.value }))}
-                  className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Body Shape</label>
-                <select
-                  value={draft.bodyShape}
-                  onChange={(e) => setDraft((p) => ({ ...p, bodyShape: e.target.value as BodyShape }))}
-                  className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="circle">Circle</option>
-                  <option value="square">Square</option>
-                  <option value="triangle">Triangle</option>
-                  <option value="pentagon">Pentagon</option>
-                  <option value="hexagon">Hexagon</option>
-                  <option value="star">Star</option>
-                </select>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1.5">Notes</label>
-                <input
-                  type="text"
-                  maxLength={140}
-                  value={draft.description}
-                  onChange={(e) => setDraft((p) => ({ ...p, description: e.target.value }))}
-                  className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
-                />
-              </div>
-
-              <SliderField
-                label="Size"
-                value={draft.bodySize}
-                min={16}
-                max={38}
-                step={1}
-                onChange={(v) => setDraft((p) => ({ ...p, bodySize: v }))}
-              />
-              <SliderField
-                label="Speed"
-                value={draft.speedMultiplier}
-                min={0.6}
-                max={1.6}
-                step={0.05}
-                onChange={(v) => setDraft((p) => ({ ...p, speedMultiplier: v }))}
-              />
-              <SliderField
-                label="Health"
-                value={draft.healthMultiplier}
-                min={0.6}
-                max={2.2}
-                step={0.05}
-                onChange={(v) => setDraft((p) => ({ ...p, healthMultiplier: v }))}
-              />
-              <SliderField
-                label="Regen"
-                value={draft.regenMultiplier}
-                min={0.5}
-                max={2.5}
-                step={0.1}
-                onChange={(v) => setDraft((p) => ({ ...p, regenMultiplier: v }))}
-              />
-              <SliderField
-                label="Body Damage"
-                value={draft.bodyDamageMultiplier}
-                min={0.6}
-                max={2.2}
-                step={0.05}
-                onChange={(v) => setDraft((p) => ({ ...p, bodyDamageMultiplier: v }))}
-              />
-              <SliderField
-                label="View Zoom"
-                value={draft.fovMultiplier}
-                min={0.85}
-                max={1.55}
-                step={0.05}
-                onChange={(v) => setDraft((p) => ({ ...p, fovMultiplier: v }))}
-              />
-
-              <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <div className="flex items-center gap-2">
-                  <span className="text-slate-600 dark:text-slate-400 font-semibold">Color:</span>
-                  <input
-                    type="color"
-                    value={draft.color || TEAM_COLORS[save.selectedColor].fill}
-                    onChange={(e) => setDraft((p) => ({ ...p, color: e.target.value }))}
-                    className="h-8 w-12 rounded bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setDraft((p) => ({ ...p, color: undefined }))}
-                    className="px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-800"
-                  >
-                    Team Color
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleDuplicateTank}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold"
-                >
-                  Duplicate
-                </button>
-              </div>
-            </div>
-          )}
-
-          {activeTab === 'json' && (
-            <div className="flex flex-col gap-3 text-xs">
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportJson}
-                  className="px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold flex items-center gap-1.5"
-                >
-                  <Download className="w-4 h-4 text-sky-500" />
-                  <span>Export JSON</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleImportJson}
-                  className="px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-white font-bold flex items-center gap-1.5"
-                >
-                  <Upload className="w-4 h-4" />
-                  <span>Import JSON</span>
-                </button>
-              </div>
-              <textarea
-                rows={13}
-                value={jsonInput}
-                onChange={(e) => setJsonInput(e.target.value)}
-                placeholder="Paste tank JSON here..."
-                className="w-full p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono text-[11px] focus:outline-none focus:border-sky-500"
-              />
-            </div>
-          )}
-        </div>
+          </aside>
+        )}
       </div>
+
+      {packModalOpen && (
+        <PackManagerModal
+          save={save}
+          onUpdateSave={onUpdateSave}
+          initialTab={packModalTab}
+          initialReplaceTargetId={tank.id}
+          onSelectTankForEdit={(t) => {
+            setTank(structuredClone(t));
+            setSelection(t.barrels[0] ? { kind: 'barrel', id: t.barrels[0].id } : { kind: 'body' });
+            setUndoStack([]);
+            setRedoStack([]);
+            setSaveState('saved');
+          }}
+          onClose={() => setPackModalOpen(false)}
+        />
+      )}
     </div>
   );
 };
 
-const SliderField: React.FC<{
+const PropSection: React.FC<{
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}> = ({ title, open, onToggle, children }) => (
+  <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
+    <button
+      type="button"
+      onClick={onToggle}
+      className="w-full min-h-[38px] px-2.5 flex items-center justify-between bg-slate-50 dark:bg-slate-950/60 font-bold text-xs"
+    >
+      <span>{title}</span>
+      {open ? <ChevronDown className="w-4 h-4 text-slate-400" /> : <ChevronRight className="w-4 h-4 text-slate-400" />}
+    </button>
+    {open && <div className="p-2.5 bg-white dark:bg-slate-900">{children}</div>}
+  </div>
+);
+
+const NumSlider: React.FC<{
   label: string;
   value: number;
   min: number;
   max: number;
   step: number;
+  def: number;
   onChange: (val: number) => void;
-}> = ({ label, value, min, max, step, onChange }) => (
-  <div>
-    <div className="flex justify-between text-slate-700 dark:text-slate-300 font-semibold mb-1">
-      <span>{label}</span>
-      <span className="font-mono text-sky-600 dark:text-sky-300 tabular-nums">{Number(value.toFixed(2))}</span>
+}> = ({ label, value, min, max, step, def, onChange }) => (
+  <div className="space-y-1">
+    <div className="flex items-center justify-between gap-1.5">
+      <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 truncate">{label}</span>
+      <div className="flex items-center gap-1 shrink-0">
+        <input
+          type="number"
+          value={Number.isFinite(value) ? Number(value.toFixed(2)) : def}
+          min={min}
+          max={max}
+          step={step}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            if (Number.isFinite(v)) onChange(Math.max(min, Math.min(max, v)));
+          }}
+          className="w-16 px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono tabular-nums text-[11px] text-right"
+        />
+        <button
+          type="button"
+          onClick={() => onChange(def)}
+          className="w-6 h-6 rounded hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+          title={`Reset to ${def}`}
+        >
+          <RotateCcw className="w-3 h-3" />
+        </button>
+      </div>
     </div>
     <input
       type="range"
+      value={Number.isFinite(value) ? value : def}
       min={min}
       max={max}
       step={step}
-      value={value}
       onChange={(e) => onChange(Number(e.target.value))}
-      className="w-full accent-sky-500"
+      className="w-full accent-sky-600 h-2 cursor-pointer"
     />
   </div>
 );

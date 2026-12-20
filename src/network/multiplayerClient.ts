@@ -1,4 +1,6 @@
 import type {
+  AbilityType,
+  AreaEffect,
   ArenaConfig,
   ChatMessage,
   LobbyPlayerInfo,
@@ -8,6 +10,7 @@ import type {
   StatKey,
   TankClassConfig,
   TeamColorId,
+  TeamZone,
 } from '../types/game.ts';
 
 export interface NetworkSnapshot {
@@ -36,6 +39,10 @@ export interface NetworkSnapshot {
     opacity: number;
     hitFlash: number;
     invincibleTimer: number;
+    healFlash?: number;
+    poisonTimer?: number;
+    activeAuraRadius?: number;
+    activeAuraColor?: string;
   }>;
   shapes: Array<{
     id: string;
@@ -49,6 +56,7 @@ export interface NetworkSnapshot {
     color: string;
     sides: number;
     hitFlash: number;
+    poisonTimer?: number;
   }>;
   bosses: Array<{
     id: string;
@@ -63,6 +71,7 @@ export interface NetworkSnapshot {
     color: string;
     telegraphTimer: number;
     hitFlash: number;
+    poisonTimer?: number;
     turretAngles: number[];
   }>;
   projectiles: Array<{
@@ -72,11 +81,14 @@ export interface NetworkSnapshot {
     type: 'bullet' | 'rocket' | 'drone' | 'trap' | 'minion' | 'swarm' | 'missile';
     shape?: 'circle' | 'square' | 'triangle' | 'pentagon' | 'star' | 'diamond';
     color?: string;
+    isHealing?: boolean;
     x: number;
     y: number;
     angle: number;
     radius: number;
   }>;
+  areaEffects?: AreaEffect[];
+  teamZones?: TeamZone[];
   killFeed: Array<{
     id: string;
     killerName: string;
@@ -84,6 +96,20 @@ export interface NetworkSnapshot {
     weaponName: string;
     timestamp: number;
   }>;
+  levelLimitState?: {
+    configuredLevelLimit: number;
+    effectiveLevelLimit: number;
+    autoExpanded: boolean;
+    highestRequiredCustomLevel: number;
+  };
+}
+
+export interface HostInfo {
+  port: number;
+  lanAddresses: string[];
+  wsPath: string;
+  mode: string;
+  noCheatsDefault?: boolean;
 }
 
 export interface LobbyStatePayload {
@@ -93,6 +119,7 @@ export interface LobbyStatePayload {
   ownerId: string;
   settings: LobbySettings;
   players: LobbyPlayerInfo[];
+  bannedPlayers?: Array<{ id: string; name: string }>;
   chat: ChatMessage[];
 }
 
@@ -101,10 +128,16 @@ export interface MultiplayerEvents {
   onDisconnect?: () => void;
   onPing?: (pingMs: number) => void;
   onLobbyState?: (lobby: LobbyStatePayload) => void;
-  onGameStarted?: (payload: { roomId: string; arenaConfig: ArenaConfig; myTankId: string }) => void;
+  onGameStarted?: (payload: {
+    roomId: string;
+    arenaConfig: ArenaConfig;
+    myTankId: string;
+    isAdmin?: boolean;
+    isOwner?: boolean;
+  }) => void;
   onGameEnded?: () => void;
   onSnapshot?: (snapshot: NetworkSnapshot) => void;
-  onPlayerDied?: (summary: { killerName: string; score: number; level: number; kills: number; survivalSec: number }) => void;
+  onPlayerDied?: (summary: { killerName: string; killerType?: 'bot' | 'player' | 'boss' | 'hazard'; score: number; level: number; xp?: number; kills: number; survivalSec: number }) => void;
   onChat?: (msg: ChatMessage) => void;
   onError?: (message: string) => void;
   onKicked?: (message: string) => void;
@@ -138,6 +171,12 @@ export async function fetchServerList(customAddress?: string): Promise<ServerLis
   if (!res.ok) throw new Error('Failed to fetch server list');
   const data = (await res.json()) as { servers?: ServerListing[] };
   return data.servers ?? [];
+}
+
+export async function fetchHostInfo(): Promise<HostInfo> {
+  const res = await fetch('/api/host-info');
+  if (!res.ok) throw new Error('Failed to load host info');
+  return (await res.json()) as HostInfo;
 }
 
 export class MultiplayerClient {
@@ -207,7 +246,7 @@ export class MultiplayerClient {
             } else if (t === 'snapshot') {
               this.events.onSnapshot?.(msg.snapshot as NetworkSnapshot);
             } else if (t === 'player_died') {
-              this.events.onPlayerDied?.(msg.summary as { killerName: string; score: number; level: number; kills: number; survivalSec: number });
+              this.events.onPlayerDied?.(msg.summary as { killerName: string; killerType?: 'bot' | 'player' | 'boss' | 'hazard'; score: number; level: number; xp?: number; kills: number; survivalSec: number });
             } else if (t === 'chat_message') {
               this.events.onChat?.(msg.message as ChatMessage);
             } else if (t === 'kicked') {
@@ -316,6 +355,26 @@ export class MultiplayerClient {
     this.send({ type: 'kick_player', targetId });
   }
 
+  public banPlayer(targetId: string): void {
+    this.send({ type: 'ban_player', targetId });
+  }
+
+  public unbanPlayer(banId: string): void {
+    this.send({ type: 'unban_player', banId });
+  }
+
+  public setAdmin(targetId: string, isAdmin: boolean): void {
+    this.send({ type: 'set_admin', targetId, isAdmin });
+  }
+
+  public adminAction(payload: Record<string, unknown>): void {
+    this.send({ type: 'admin_action', ...payload });
+  }
+
+  public triggerAbility(abilityId?: string): void {
+    this.send({ type: 'trigger_ability', abilityId });
+  }
+
   public lockLobby(locked: boolean): void {
     this.send({ type: 'lock_lobby', locked });
   }
@@ -353,11 +412,39 @@ export class MultiplayerClient {
     this.send({ type: 'evolve', classId });
   }
 
-  public sendRespawn(): void {
-    this.send({ type: 'respawn' });
+  public sendRespawn(tankId?: string): void {
+    this.send({ type: 'respawn', tankId });
   }
 
   public setSandboxBots(botCount: number): void {
     this.send({ type: 'set_sandbox_bots', botCount });
+  }
+
+  public setLevelLimit(
+    configuredLevelLimit: number,
+    options?: { levelCapEnabled?: boolean; instantMaxLevel?: boolean },
+  ): void {
+    this.send({
+      type: 'set_level_limit',
+      configuredLevelLimit,
+      ...options,
+    });
+  }
+
+  public updateLobbyPack(
+    tanks: TankClassConfig[],
+    packId: string | null,
+    packName: string | null,
+  ): void {
+    this.send({
+      type: 'update_lobby_pack',
+      tanks,
+      packId,
+      packName,
+    });
+  }
+
+  public triggerSandboxAbility(abilityType: AbilityType): void {
+    this.send({ type: 'admin_action', action: 'trigger_ability', abilityType });
   }
 }

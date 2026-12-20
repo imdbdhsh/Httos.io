@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Ban,
   Crosshair,
   Eye,
   FastForward,
   GitBranch,
+  Heart,
   Maximize2,
   MessageSquare,
   Minus,
@@ -11,17 +13,25 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Settings,
   Shield,
   Sliders,
   Sparkles,
+  UserX,
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import { soundEngine } from '../audio/soundEngine.ts';
 import { ALL_BOSS_TYPES, BOSS_SPECS } from '../game/bosses.ts';
 import {
   ALL_SHAPE_KINDS,
+  DEFAULT_BOT_COUNTS,
+  DEFAULT_CONFIGURED_LEVEL_LIMIT,
+  HARD_MAX_PLAYER_LEVEL,
+  HEALER_STAT_DEFINITIONS,
+  LEVEL_LIMIT_PRESETS,
   MAP_THEMES,
   MAX_STAT_LEVEL,
   SHAPE_PRESET_LABELS,
@@ -30,18 +40,20 @@ import {
   TEAM_COLORS,
 } from '../game/constants.ts';
 import { GameEngine } from '../game/engine.ts';
-import { darkenHexColor } from '../game/physics.ts';
+import { computeEffectiveLevelLimit } from '../game/packs.ts';
 import { getAvailableEvolutions, setTankLevelDirectly, upgradeTankStat, xpRequiredForLevel } from '../game/progression.ts';
 import { drawTankPreview, renderGameWorld } from '../game/renderer.ts';
 import { ALL_TANK_LIST, TANK_CLASSES, getTankClass } from '../game/tanks.ts';
 import type { MultiplayerClient, NetworkSnapshot } from '../network/multiplayerClient.ts';
 import type {
+  AbilityType,
   ArenaConfig,
   BossType,
   ChatMessage,
   GameMode,
   KillFeedItem,
   LeaderboardEntry,
+  LobbyPlayerInfo,
   MapTheme,
   PlayerSaveData,
   ShapeKind,
@@ -51,22 +63,37 @@ import type {
   TankEntity,
 } from '../types/game.ts';
 import { MobileControls } from './MobileControls.tsx';
+import { SettingsModal } from './SettingsModal.tsx';
 import { TankUpgradeTree } from './TankUpgradeTree.tsx';
 
 interface GameViewProps {
   mode: GameMode;
   online: boolean;
   onlineIsOwner?: boolean;
+  onlineIsAdmin?: boolean;
+  onlineIsOfficial?: boolean;
+  onlineLobbyPlayers?: LobbyPlayerInfo[];
+  onlineBannedPlayers?: Array<{ id: string; name: string }>;
   mpClient: MultiplayerClient | null;
   onlineArenaConfig: ArenaConfig | null;
   onlineMyTankId: string | null;
   onlineChat: ChatMessage[];
   save: PlayerSaveData;
+  startingTankId?: string;
   testTankConfig?: TankClassConfig;
   onUpdateSave: (updater: (prev: PlayerSaveData) => PlayerSaveData) => void;
   onExitToMenu: () => void;
   onReturnToEditor?: () => void;
-  onRecordMatch: (result: { score: number; level: number; kills: number; durationSec: number; tankName: string; mode: GameMode; online: boolean }) => void;
+  onRecordMatch: (result: { score: number; level: number; xp?: number; kills: number; durationSec: number; tankName: string; mode: GameMode; online: boolean }) => void;
+}
+
+interface HudActiveAbility {
+  id: string;
+  type: AbilityType;
+  label: string;
+  color: string;
+  cooldown: number;
+  cooldownLeft: number;
 }
 
 interface HudSnapshot {
@@ -80,6 +107,9 @@ interface HudSnapshot {
   kills: number;
   classId: string;
   className: string;
+  isHealer: boolean;
+  startingTreeRootId?: string;
+  activeAbilities: HudActiveAbility[];
   upgradePoints: number;
   stats: TankEntity['stats'];
   evolutions: TankClassConfig[];
@@ -95,8 +125,19 @@ interface HudSnapshot {
   infiniteAmmo: boolean;
   gameSpeed: number;
   botCount: number;
+  configuredLevelLimit: number;
+  effectiveLevelLimit: number;
+  autoExpandedLevelLimit: boolean;
+  highestRequiredCustomLevel: number;
   alive: boolean;
 }
+
+const ABILITY_SHORT_LABELS: Record<AbilityType, string> = {
+  healing_aura: 'Heal Pulse',
+  explosion: 'Blue Blast',
+  poison: 'Poison',
+  homing: 'Homing',
+};
 
 function resolveEffectiveMapTheme(ui: PlayerSaveData['ui']): MapTheme {
   if (ui.uiTheme === 'light' && (ui.mapTheme === 'dark' || ui.mapTheme === 'minimal')) {
@@ -109,11 +150,16 @@ export const GameView: React.FC<GameViewProps> = ({
   mode,
   online,
   onlineIsOwner = false,
+  onlineIsAdmin = false,
+  onlineIsOfficial = false,
+  onlineLobbyPlayers = [],
+  onlineBannedPlayers = [],
   mpClient,
   onlineArenaConfig,
   onlineMyTankId,
   onlineChat,
   save,
+  startingTankId,
   testTankConfig,
   onUpdateSave,
   onExitToMenu,
@@ -140,6 +186,9 @@ export const GameView: React.FC<GameViewProps> = ({
   } | null>(null);
 
   const [sandboxOpen, setSandboxOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settingsOpen;
   const [upgradeTreeOpen, setUpgradeTreeOpen] = useState(false);
   const upgradeTreeOpenRef = useRef(false);
   const [chatOpen, setChatOpen] = useState(false);
@@ -147,6 +196,27 @@ export const GameView: React.FC<GameViewProps> = ({
   const [scoreboardExpanded, setScoreboardExpanded] = useState(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
+
+  const [isOwnerLive, setIsOwnerLive] = useState(onlineIsOwner);
+  const [isAdminLive, setIsAdminLive] = useState(onlineIsOwner || onlineIsAdmin);
+  const [lobbyPlayersLive, setLobbyPlayersLive] = useState<LobbyPlayerInfo[]>(onlineLobbyPlayers);
+  const [bannedPlayersLive, setBannedPlayersLive] = useState<Array<{ id: string; name: string }>>(onlineBannedPlayers);
+
+  useEffect(() => {
+    setIsOwnerLive(onlineIsOwner);
+    setIsAdminLive(onlineIsOwner || onlineIsAdmin);
+  }, [onlineIsOwner, onlineIsAdmin]);
+  useEffect(() => {
+    setLobbyPlayersLive(onlineLobbyPlayers);
+  }, [onlineLobbyPlayers]);
+  useEffect(() => {
+    setBannedPlayersLive(onlineBannedPlayers);
+  }, [onlineBannedPlayers]);
+
+  const noCheatsActive = Boolean(online && onlineArenaConfig?.noCheats);
+  const canOpenAdminOrSandbox =
+    mode === 'sandbox' || (online && !onlineIsOfficial && !noCheatsActive && (isOwnerLive || isAdminLive));
+  const isOnlineAdminDrawer = online && !onlineIsOfficial && !noCheatsActive && (isOwnerLive || isAdminLive);
 
   const engineRef = useRef<GameEngine | null>(null);
   const playerIdRef = useRef<string | null>(online ? onlineMyTankId : null);
@@ -186,6 +256,9 @@ export const GameView: React.FC<GameViewProps> = ({
     kills: 0,
     classId: 'tank',
     className: 'Tank',
+    isHealer: false,
+    startingTreeRootId: startingTankId,
+    activeAbilities: [],
     upgradePoints: 0,
     stats: {
       healthRegen: 0,
@@ -196,6 +269,7 @@ export const GameView: React.FC<GameViewProps> = ({
       bulletDamage: 0,
       reload: 0,
       movementSpeed: 0,
+      healingPower: 0,
     },
     evolutions: [],
     leaderboard: [],
@@ -210,6 +284,14 @@ export const GameView: React.FC<GameViewProps> = ({
     infiniteAmmo: false,
     gameSpeed: 1,
     botCount: mode === 'sandbox' ? save.sandboxBotCount : 0,
+    configuredLevelLimit:
+      onlineArenaConfig?.configuredLevelLimit ??
+      (mode === 'sandbox' ? save.sandboxConfiguredLevelLimit ?? DEFAULT_CONFIGURED_LEVEL_LIMIT : DEFAULT_CONFIGURED_LEVEL_LIMIT),
+    effectiveLevelLimit:
+      onlineArenaConfig?.effectiveLevelLimit ??
+      (mode === 'sandbox' ? save.sandboxConfiguredLevelLimit ?? DEFAULT_CONFIGURED_LEVEL_LIMIT : DEFAULT_CONFIGURED_LEVEL_LIMIT),
+    autoExpandedLevelLimit: Boolean(onlineArenaConfig?.autoExpandedLevelLimit),
+    highestRequiredCustomLevel: onlineArenaConfig?.highestRequiredCustomLevel ?? 0,
     alive: true,
   });
 
@@ -227,17 +309,37 @@ export const GameView: React.FC<GameViewProps> = ({
     }
     prevEvoCountRef.current = evos.length;
 
+    const activeAbilities: HudActiveAbility[] = (cls.abilities ?? [])
+      .filter((a) => a.enabled && a.activation === 'active')
+      .map((a) => ({
+        id: a.id,
+        type: a.type,
+        label: ABILITY_SHORT_LABELS[a.type] ?? a.type,
+        color: a.color || (a.type === 'explosion' ? '#3b82f6' : a.type === 'healing_aura' ? '#22c55e' : a.type === 'poison' ? '#84cc16' : '#a855f7'),
+        cooldown: a.cooldown,
+        cooldownLeft: Math.max(0, p?.abilityCooldowns?.[a.id] ?? 0),
+      }));
+
+    const netLimits = online ? netSnapshotRef.current?.levelLimitState : undefined;
+    const configuredCap = netLimits?.configuredLevelLimit ?? engine.configuredLevelLimit;
+    const effectiveCap = netLimits?.effectiveLevelLimit ?? engine.effectiveLevelLimit;
+    const autoExpandedCap = netLimits?.autoExpanded ?? engine.autoExpandedLevelLimit;
+    const highestCustomReq = netLimits?.highestRequiredCustomLevel ?? engine.highestRequiredCustomLevel;
+
     setHud({
       hp: Math.round(p?.hp ?? 0),
       maxHp: Math.round(p?.maxHp ?? 50),
       xp: Math.round(p?.xp ?? 0),
       xpCurrentLevel: xpRequiredForLevel(lv),
-      xpNextLevel: xpRequiredForLevel(Math.min(45, lv + 1)),
+      xpNextLevel: xpRequiredForLevel(Math.min(effectiveCap, lv + 1)),
       level: lv,
       score: Math.round(p?.score ?? 0),
       kills: p?.kills ?? 0,
       classId: cls.id,
       className: cls.name,
+      isHealer: Boolean(cls.isHealer),
+      startingTreeRootId: p?.startingTreeRootId,
+      activeAbilities,
       upgradePoints: p?.upgradePoints ?? 0,
       stats: p
         ? { ...p.stats }
@@ -250,6 +352,7 @@ export const GameView: React.FC<GameViewProps> = ({
             bulletDamage: 0,
             reload: 0,
             movementSpeed: 0,
+            healingPower: 0,
           },
       evolutions: evos,
       leaderboard: engine.getLeaderboard(8),
@@ -264,9 +367,13 @@ export const GameView: React.FC<GameViewProps> = ({
       infiniteAmmo: Boolean(p?.infiniteAmmo),
       gameSpeed: engine.gameSpeed,
       botCount: engine.tanks.filter((t) => t.isBot).length,
+      configuredLevelLimit: configuredCap,
+      effectiveLevelLimit: effectiveCap,
+      autoExpandedLevelLimit: autoExpandedCap,
+      highestRequiredCustomLevel: highestCustomReq,
       alive: Boolean(p && p.hp > 0),
     });
-  }, [mpClient]);
+  }, [mpClient, online]);
 
   // Sync body[data-state]
   useEffect(() => {
@@ -310,8 +417,18 @@ export const GameView: React.FC<GameViewProps> = ({
       onSnapshot: (snap) => {
         netSnapshotRef.current = snap;
       },
-      onGameStarted: ({ myTankId }) => {
+      onLobbyState: (lobbyState) => {
+        setLobbyPlayersLive(lobbyState.players);
+        setBannedPlayersLive(lobbyState.bannedPlayers ?? []);
+        const ownerBool = lobbyState.ownerId === mpClient.clientId;
+        const me = lobbyState.players.find((p) => p.id === mpClient.clientId);
+        setIsOwnerLive(ownerBool);
+        setIsAdminLive(ownerBool || Boolean(me?.isAdmin));
+      },
+      onGameStarted: ({ myTankId, isAdmin, isOwner }) => {
         playerIdRef.current = myTankId;
+        if (typeof isOwner === 'boolean') setIsOwnerLive(isOwner);
+        if (typeof isAdmin === 'boolean') setIsAdminLive(isAdmin);
         setDeathSummary(null);
         setSpectating(false);
         setGameState('playing');
@@ -319,6 +436,23 @@ export const GameView: React.FC<GameViewProps> = ({
       onPlayerDied: (summary) => {
         setDeathSummary(summary);
         setGameState('gameover');
+        onRecordMatchRef.current({
+          score: summary.score,
+          level: summary.level,
+          xp: (summary as { xp?: number }).xp ?? 0,
+          kills: summary.kills,
+          durationSec: summary.survivalSec,
+          tankName: getTankClass(
+            engineRef.current?.tanks.find((t) => t.id === playerIdRef.current)?.classId ?? startingTankId ?? 'tank',
+            saveRef.current.customTanks,
+            testTankConfig,
+          ).name,
+          mode,
+          online: true,
+        });
+      },
+      onKicked: () => {
+        onExitToMenu();
       },
       onPing: () => {},
       onGameEnded: () => {
@@ -335,26 +469,54 @@ export const GameView: React.FC<GameViewProps> = ({
     if (!ctx) return;
 
     const savedSandboxBots = Math.max(0, Math.min(25, saveRef.current.sandboxBotCount ?? 0));
+    const allowOfflineCustom = mode === 'sandbox' || mode === 'test_arena';
+    const activePack =
+      saveRef.current.packs.find((pk) => pk.id === saveRef.current.activePackId) ??
+      saveRef.current.packs[0] ??
+      null;
+    const offlineCustomPool = allowOfflineCustom
+      ? [
+          ...(activePack ? activePack.tanks : saveRef.current.customTanks),
+          ...(testTankConfig ? [testTankConfig] : []),
+        ]
+      : [];
+    const offlineConfiguredLimit =
+      mode === 'sandbox'
+        ? (saveRef.current.sandboxConfiguredLevelLimit ?? DEFAULT_CONFIGURED_LEVEL_LIMIT)
+        : DEFAULT_CONFIGURED_LEVEL_LIMIT;
+    const offlineCapDisabled = mode === 'sandbox' && saveRef.current.sandboxLevelCapEnabled === false;
+    const offlineLimitCalc = computeEffectiveLevelLimit(
+      offlineCapDisabled ? HARD_MAX_PLAYER_LEVEL : offlineConfiguredLimit,
+      offlineCustomPool,
+    );
 
     const arenaConfig: ArenaConfig = online && onlineArenaConfig
       ? onlineArenaConfig
       : {
           mode,
-          width: mode === 'test_arena' ? 1800 : mode === 'sandbox' ? 2600 : 3200,
-          height: mode === 'test_arena' ? 1800 : mode === 'sandbox' ? 2600 : 3200,
+          width: mode === 'test_arena' ? 1800 : mode === 'sandbox' ? 5200 : 6400,
+          height: mode === 'test_arena' ? 1800 : mode === 'sandbox' ? 5200 : 6400,
           xpMultiplier: mode === 'sandbox' ? 2.5 : 1.25,
           shapeDensity: mode === 'sandbox' ? 1.1 : 1.15,
           shapePreset: saveRef.current.ui.shapePreset ?? 'standard',
           rareShapeMultiplier: saveRef.current.ui.rareShapeMultiplier ?? 1,
-          botCount: mode === 'test_arena' ? 0 : mode === 'sandbox' ? savedSandboxBots : 11,
+          botCount: mode === 'test_arena' ? 0 : mode === 'sandbox' ? savedSandboxBots : DEFAULT_BOT_COUNTS.offline,
           botDifficulty: 'normal',
           bossEnabled: mode !== 'test_arena' && mode !== 'sandbox',
           friendlyFire: false,
-          allowCustomTanks: true,
+          allowCustomTanks: allowOfflineCustom,
           teamColors: ['red', 'blue', 'green', 'purple', 'yellow', 'orange', 'cyan', 'pink', 'white', 'black'],
           obstaclesEnabled: mode === 'four_teams',
           mapTheme: resolveEffectiveMapTheme(saveRef.current.ui),
-          levelCap: 45,
+          levelCap: offlineLimitCalc.effectiveLevelLimit,
+          configuredLevelLimit: offlineConfiguredLimit,
+          effectiveLevelLimit: offlineLimitCalc.effectiveLevelLimit,
+          autoExpandedLevelLimit: offlineCapDisabled ? false : offlineLimitCalc.autoExpanded,
+          highestRequiredCustomLevel: offlineLimitCalc.highestRequiredCustomLevel,
+          levelCapEnabled: !offlineCapDisabled,
+          instantMaxLevel: mode === 'sandbox' && Boolean(saveRef.current.sandboxInstantMax),
+          activePackId: allowOfflineCustom ? (activePack?.id ?? null) : null,
+          activePackName: allowOfflineCustom ? (activePack?.name ?? null) : null,
         };
 
     const engine = new GameEngine(
@@ -370,10 +532,11 @@ export const GameView: React.FC<GameViewProps> = ({
           onRecordMatchRef.current({
             score: summary.score,
             level: summary.level,
+            xp: summary.xp,
             kills: summary.kills,
             durationSec: summary.survivalSec,
             tankName: getTankClass(
-              engine.tanks.find((t) => t.id === playerIdRef.current)?.classId ?? saveRef.current.selectedTankId,
+              engine.tanks.find((t) => t.id === playerIdRef.current)?.classId ?? startingTankId ?? 'tank',
               saveRef.current.customTanks,
               testTankConfig,
             ).name,
@@ -385,19 +548,36 @@ export const GameView: React.FC<GameViewProps> = ({
       false,
     );
 
-    engine.customTanks = [...saveRef.current.customTanks];
-    if (testTankConfig) {
-      engine.customTanks.push(testTankConfig);
-    }
+    engine.setActiveCustomTanks(
+      offlineCustomPool,
+      allowOfflineCustom ? (activePack?.id ?? null) : null,
+      allowOfflineCustom ? (activePack?.name ?? null) : null,
+      offlineConfiguredLimit,
+    );
 
     if (!online) {
       engine.initializeWorld(true);
-      const startId = testTankConfig ? testTankConfig.id : saveRef.current.selectedTankId;
+      const isSandbox = mode === 'sandbox' || mode === 'test_arena';
+      const startId = testTankConfig
+        ? testTankConfig.id
+        : startingTankId || 'tank';
+      const startCustom = isSandbox
+        ? (testTankConfig ?? saveRef.current.customTanks.find((t) => t.id === startId))
+        : undefined;
+      const carryOver =
+        mode !== 'test_arena'
+          ? {
+              xp: Math.floor((saveRef.current.lastMatchXp ?? 0) * 0.2),
+              level: Math.max(1, Math.floor((saveRef.current.lastMatchLevel ?? 1) * 0.2)),
+            }
+          : undefined;
       const player = engine.spawnPlayer(
         saveRef.current.playerName,
         startId,
         saveRef.current.selectedColor,
-        testTankConfig ?? saveRef.current.customTanks.find((t) => t.id === startId),
+        startCustom,
+        undefined,
+        carryOver,
       );
       playerIdRef.current = player.id;
     }
@@ -413,10 +593,18 @@ export const GameView: React.FC<GameViewProps> = ({
     };
 
     const updateCanvasSize = () => {
-      const q = saveRef.current.graphics.renderQuality;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2) * q;
-      canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
-      canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+      const gfx = saveRef.current.graphics;
+      if (gfx.customResolutionEnabled) {
+        const cw = Math.max(320, Math.min(3840, Math.round(gfx.customResolutionWidth ?? 1280)));
+        const ch = Math.max(200, Math.min(2160, Math.round(gfx.customResolutionHeight ?? 720)));
+        canvas.width = cw;
+        canvas.height = ch;
+      } else {
+        const q = gfx.renderQuality;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2) * q;
+        canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+        canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+      }
     };
     updateCanvasSize();
     const ro = new ResizeObserver(updateCanvasSize);
@@ -549,6 +737,10 @@ export const GameView: React.FC<GameViewProps> = ({
                 barrelBurstTimer: [],
                 autoTurretAngles: [],
                 hitFlash: st.hitFlash,
+                healFlash: st.healFlash,
+                poisonTimer: st.poisonTimer,
+                activeAuraRadius: st.activeAuraRadius,
+                activeAuraColor: st.activeAuraColor,
                 opacity: st.opacity,
                 idleTime: 0,
                 invincibleTimer: st.invincibleTimer,
@@ -588,6 +780,10 @@ export const GameView: React.FC<GameViewProps> = ({
               local.stats = st.stats;
               local.opacity = st.opacity;
               local.hitFlash = st.hitFlash;
+              local.healFlash = st.healFlash;
+              local.poisonTimer = st.poisonTimer;
+              local.activeAuraRadius = st.activeAuraRadius;
+              local.activeAuraColor = st.activeAuraColor;
               local.invincibleTimer = st.invincibleTimer;
             }
           }
@@ -644,6 +840,7 @@ export const GameView: React.FC<GameViewProps> = ({
               slot.type = sp.type;
               slot.shape = sp.shape;
               slot.color = sp.color;
+              slot.isHealing = sp.isHealing;
               slot.x = sp.x;
               slot.y = sp.y;
               slot.angle = sp.angle;
@@ -652,8 +849,10 @@ export const GameView: React.FC<GameViewProps> = ({
               slot.active = false;
               slot.shape = undefined;
               slot.color = undefined;
+              slot.isHealing = undefined;
             }
           }
+          engine.areaEffects = snap.areaEffects ?? [];
 
           activePlayer = engine.tanks.find((t) => t.id === playerIdRef.current);
         }
@@ -701,10 +900,20 @@ export const GameView: React.FC<GameViewProps> = ({
         camera.zoom += (desiredZoom - camera.zoom) * (1 - Math.exp(-6 * rawDt));
       }
 
-      const q = saveRef.current.graphics.renderQuality;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2) * q;
+      const gfxNow = saveRef.current.graphics;
+      if (gfxNow.customResolutionEnabled) {
+        const cw = Math.max(320, Math.min(3840, Math.round(gfxNow.customResolutionWidth ?? 1280)));
+        const ch = Math.max(200, Math.min(2160, Math.round(gfxNow.customResolutionHeight ?? 720)));
+        if (canvas.width !== cw || canvas.height !== ch) {
+          canvas.width = cw;
+          canvas.height = ch;
+        }
+      }
+      const scaleX = canvas.width / Math.max(1, window.innerWidth);
+      const scaleY = canvas.height / Math.max(1, window.innerHeight);
       ctx.save();
-      ctx.scale(dpr, dpr);
+      ctx.imageSmoothingEnabled = !gfxNow.lowDetailMode && gfxNow.antiAliasing;
+      ctx.scale(scaleX, scaleY);
       renderGameWorld(ctx, window.innerWidth, window.innerHeight, {
         width: engine.config.width,
         height: engine.config.height,
@@ -714,6 +923,8 @@ export const GameView: React.FC<GameViewProps> = ({
         obstacles: engine.obstacles,
         projectiles: engine.projectiles,
         particles: engine.particles,
+        areaEffects: engine.areaEffects,
+        teamZones: engine.getTeamZones(),
         customTanks: engine.customTanks,
         mapTheme: online
           ? (onlineArenaConfig?.mapTheme ?? resolveEffectiveMapTheme(saveRef.current.ui))
@@ -738,6 +949,19 @@ export const GameView: React.FC<GameViewProps> = ({
           mCtx.fillRect(0, 0, mw, mh);
           const sx = mw / engine.config.width;
           const sy = mh / engine.config.height;
+
+          const miniZones = engine.getTeamZones();
+          for (const z of miniZones) {
+            mCtx.save();
+            mCtx.fillStyle = TEAM_COLORS[z.teamColor].fill;
+            mCtx.globalAlpha = 0.35;
+            mCtx.fillRect(z.x * sx, z.y * sy, z.width * sx, z.height * sy);
+            mCtx.strokeStyle = TEAM_COLORS[z.teamColor].stroke;
+            mCtx.globalAlpha = 0.7;
+            mCtx.lineWidth = 1;
+            mCtx.strokeRect(z.x * sx, z.y * sy, z.width * sx, z.height * sy);
+            mCtx.restore();
+          }
 
           mCtx.fillStyle = '#475569';
           for (const obs of engine.obstacles) {
@@ -780,6 +1004,10 @@ export const GameView: React.FC<GameViewProps> = ({
       const ctrl = saveRef.current.controls;
       if (e.code === ctrl.pauseKey || e.code === 'KeyP' || e.code === 'Escape') {
         e.preventDefault();
+        if (settingsOpenRef.current) {
+          setSettingsOpen(false);
+          return;
+        }
         if (upgradeTreeOpenRef.current) {
           setUpgradeTreeOpen(false);
           return;
@@ -814,9 +1042,23 @@ export const GameView: React.FC<GameViewProps> = ({
           ...prev,
           ui: { ...prev.ui, showMinimap: !prev.ui.showMinimap },
         }));
+      } else if (e.code === 'KeyQ' && playerIdRef.current) {
+        const p = engine.tanks.find((t) => t.id === playerIdRef.current);
+        const cls = p ? getTankClass(p.classId, engine.customTanks, p.customConfig) : undefined;
+        const firstActive = cls?.abilities?.find((a) => a.enabled && a.activation === 'active');
+        if (firstActive) {
+          if (online && mpClient) {
+            mpClient.triggerAbility(firstActive.id);
+          } else if (engine.triggerTankAbility(playerIdRef.current, firstActive.id)) {
+            syncHudFromEngine();
+          }
+        }
       } else if (e.key >= '1' && e.key <= '8') {
         const idx = Number(e.key);
-        const def = STAT_DEFINITIONS.find((s) => s.index === idx);
+        const p = engine.tanks.find((t) => t.id === playerIdRef.current);
+        const cls = p ? getTankClass(p.classId, engine.customTanks, p.customConfig) : undefined;
+        const activeDefs = cls?.isHealer ? HEALER_STAT_DEFINITIONS : STAT_DEFINITIONS;
+        const def = activeDefs.find((s) => s.index === idx);
         if (def && playerIdRef.current) {
           if (online && mpClient) {
             mpClient.sendUpgradeStat(def.key);
@@ -882,7 +1124,7 @@ export const GameView: React.FC<GameViewProps> = ({
       window.removeEventListener('blur', clearInputs);
       document.removeEventListener('visibilitychange', clearInputs);
     };
-  }, [mode, online, onlineArenaConfig, mpClient, testTankConfig, syncHudFromEngine]);
+  }, [mode, online, onlineArenaConfig, mpClient, testTankConfig, startingTankId, syncHudFromEngine]);
 
   const handleUpgradeStat = (stat: StatKey) => {
     if (online && mpClient) {
@@ -921,14 +1163,29 @@ export const GameView: React.FC<GameViewProps> = ({
     setSpectating(false);
     setGameState('playing');
     if (online && mpClient) {
-      mpClient.sendRespawn();
+      mpClient.sendRespawn(startingTankId);
     } else if (engineRef.current) {
-      const startId = testTankConfig ? testTankConfig.id : save.selectedTankId;
+      const isSandbox = mode === 'sandbox' || mode === 'test_arena';
+      const startId = testTankConfig
+        ? testTankConfig.id
+        : startingTankId || 'tank';
+      const startCustom = isSandbox
+        ? (testTankConfig ?? save.customTanks.find((t) => t.id === startId))
+        : undefined;
+      const carryOver =
+        mode !== 'test_arena'
+          ? {
+              xp: Math.floor((saveRef.current.lastMatchXp ?? 0) * 0.2),
+              level: Math.max(1, Math.floor((saveRef.current.lastMatchLevel ?? 1) * 0.2)),
+            }
+          : undefined;
       const player = engineRef.current.spawnPlayer(
         save.playerName,
         startId,
         save.selectedColor,
-        testTankConfig ?? save.customTanks.find((t) => t.id === startId),
+        startCustom,
+        undefined,
+        carryOver,
       );
       if (mode === 'test_arena' || sandboxCheatsRef.current.godMode) {
         player.godMode = true;
@@ -949,7 +1206,8 @@ export const GameView: React.FC<GameViewProps> = ({
   };
 
   const xpSpan = Math.max(1, hud.xpNextLevel - hud.xpCurrentLevel);
-  const xpProgress = hud.level >= 45 ? 1 : Math.max(0, Math.min(1, (hud.xp - hud.xpCurrentLevel) / xpSpan));
+  const xpProgress =
+    hud.level >= hud.effectiveLevelLimit ? 1 : Math.max(0, Math.min(1, (hud.xp - hud.xpCurrentLevel) / xpSpan));
   const hpProgress = Math.max(0, Math.min(1, hud.hp / Math.max(1, hud.maxHp)));
 
   const sandboxMutate = (fn: (engine: GameEngine, player?: TankEntity) => void) => {
@@ -1018,15 +1276,19 @@ export const GameView: React.FC<GameViewProps> = ({
                   Exit Test
                 </button>
               )}
-              {mode === 'sandbox' && (
+              {canOpenAdminOrSandbox && (
                 <button
                   type="button"
                   data-testid="open-sandbox-btn"
                   onClick={() => setSandboxOpen((v) => !v)}
-                  className="px-2 py-0.5 rounded bg-sky-500 text-white font-sans font-bold hover:bg-sky-400 flex items-center gap-1"
+                  className={`px-3 py-1 rounded font-sans font-bold flex items-center gap-1 ${
+                    isOnlineAdminDrawer
+                      ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                      : 'bg-sky-500 text-white hover:bg-sky-400'
+                  }`}
                 >
-                  <Sliders className="w-3 h-3" />
-                  <span>Sandbox</span>
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>{isOnlineAdminDrawer ? 'Admin' : 'Sandbox'}</span>
                 </button>
               )}
             </div>
@@ -1077,81 +1339,96 @@ export const GameView: React.FC<GameViewProps> = ({
             )}
           </div>
 
-          {/* Top-Center (Full width row on mobile, center column on desktop): 8 Big Colored Stat Upgrade Buttons + Boss Health */}
+          {/* Top-Center: Conditional High-Contrast Stat Upgrade Bar (ONLY visible when upgradePoints > 0, alive, and not all stats maxed) */}
           <div className="order-3 col-span-2 sm:order-2 sm:flex-1 flex flex-col items-center gap-1.5 max-w-4xl min-w-0 mx-auto w-full">
-            {/* Stat Upgrade Strip at Top of Screen */}
-            <div
-              data-testid="top-stat-bar"
-              className={`pointer-events-auto w-full rounded-2xl p-2 ${hudCardClass}`}
-            >
-              <div className="flex items-center justify-between px-1 pb-1.5 text-xs font-bold">
-                <span className="text-slate-700 dark:text-slate-200">Upgrades (1–8)</span>
-                <span
-                  data-testid="upgrade-points-badge"
-                  className={`font-mono font-extrabold px-2 py-0.5 rounded-md ${
-                    hud.upgradePoints > 0
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                  }`}
+            {hud.upgradePoints > 0 && hud.alive && (() => {
+              const activeDefs = hud.isHealer ? HEALER_STAT_DEFINITIONS : STAT_DEFINITIONS;
+              const hasAvailableStat = activeDefs.some((d) => (hud.stats[d.key] ?? 0) < MAX_STAT_LEVEL);
+              if (!hasAvailableStat) return null;
+              const maxKey = activeDefs.length;
+              return (
+                <div
+                  data-testid="top-stat-bar"
+                  className="pointer-events-auto w-full rounded-2xl p-2 bg-white/95 dark:bg-slate-950/92 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 shadow-xl backdrop-blur-sm"
                 >
-                  Points: {hud.upgradePoints}
-                </span>
-              </div>
-              <div className="grid grid-cols-4 lg:grid-cols-8 gap-1.5">
-                {STAT_DEFINITIONS.map((def) => {
-                  const val = hud.stats[def.key] ?? 0;
-                  const isMaxed = val >= MAX_STAT_LEVEL;
-                  const canUpgrade = hud.upgradePoints > 0 && !isMaxed && hud.alive;
-                  const borderHex = darkenHexColor(def.color, 0.28);
-                  return (
-                    <button
-                      key={def.key}
-                      type="button"
-                      data-testid={`stat-btn-${def.key}`}
-                      disabled={!canUpgrade}
-                      onClick={() => handleUpgradeStat(def.key)}
-                      title={`${def.label} — Level ${val}/${MAX_STAT_LEVEL}`}
-                      style={{
-                        backgroundColor: def.color,
-                        backgroundImage:
-                          'linear-gradient(180deg, rgba(255,255,255,0.12) 0%, rgba(0,0,0,0.28) 100%)',
-                        borderColor: borderHex,
-                      }}
-                      className={`min-h-[54px] sm:min-h-[60px] px-2 py-1.5 rounded-xl border-2 text-left transition-all flex flex-col justify-between gap-1 min-w-0 text-white ${
-                        canUpgrade
-                          ? 'ring-2 ring-white/85 dark:ring-white/75 hover:brightness-110 hover:-translate-y-0.5 active:translate-y-0 cursor-pointer shadow-md'
-                          : isMaxed
-                          ? 'opacity-95 cursor-default shadow-sm'
-                          : 'opacity-80 cursor-default shadow-xs'
-                      }`}
+                  <div className="flex items-center justify-between px-1 pb-1.5 text-xs font-bold">
+                    <span className="flex items-center gap-1.5 text-slate-800 dark:text-slate-100">
+                      {hud.isHealer && <Heart className="w-3.5 h-3.5 text-emerald-500" />}
+                      <span>
+                        {hud.isHealer ? `Healer Upgrades (1–${maxKey})` : `Upgrades (1–${maxKey})`}
+                      </span>
+                    </span>
+                    <span
+                      data-testid="upgrade-points-badge"
+                      className="font-mono font-extrabold px-2.5 py-0.5 rounded-md bg-amber-400 text-slate-950"
                     >
-                      <div className="flex items-center justify-between gap-1 text-[10px] leading-none font-mono font-extrabold">
-                        <span className="px-1.5 py-0.5 rounded bg-black/30 text-white">
-                          {def.index}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded bg-black/30 text-white tabular-nums">
-                          {isMaxed ? 'MAX' : `Lv ${val}/${MAX_STAT_LEVEL}`}
-                        </span>
-                      </div>
-                      <div className="text-[11px] sm:text-xs font-extrabold leading-tight truncate drop-shadow-[0_1px_1px_rgba(0,0,0,0.65)]">
-                        {def.label}
-                      </div>
-                      <div className="grid grid-cols-7 gap-[2px] w-full h-1.5">
-                        {Array.from({ length: MAX_STAT_LEVEL }, (_, i) => (
-                          <span
-                            key={i}
-                            className="rounded-[2px] h-full"
-                            style={{
-                              backgroundColor: i < val ? 'rgba(255,255,255,0.95)' : 'rgba(0,0,0,0.28)',
-                            }}
+                      {hud.upgradePoints} {hud.upgradePoints === 1 ? 'Point' : 'Points'}
+                    </span>
+                  </div>
+                  <div
+                    className={`grid gap-1.5 ${
+                      hud.isHealer
+                        ? 'grid-cols-3 lg:grid-cols-6'
+                        : 'grid-cols-4 lg:grid-cols-8'
+                    }`}
+                  >
+                    {activeDefs.map((def) => {
+                      const val = hud.stats[def.key] ?? 0;
+                      const isMaxed = val >= MAX_STAT_LEVEL;
+                      const canUpgrade = hud.upgradePoints > 0 && !isMaxed && hud.alive;
+                      return (
+                        <button
+                          key={def.key}
+                          type="button"
+                          data-testid={`stat-btn-${def.key}`}
+                          disabled={!canUpgrade}
+                          onClick={() => handleUpgradeStat(def.key)}
+                          title={`${def.label} — Level ${val}/${MAX_STAT_LEVEL}`}
+                          className={`min-h-[58px] sm:min-h-[64px] rounded-xl border-2 text-left transition-all flex flex-col justify-between overflow-hidden min-w-0 bg-white dark:bg-slate-900 ${
+                            canUpgrade
+                              ? 'border-slate-300 dark:border-slate-600 hover:border-sky-500 hover:-translate-y-0.5 active:translate-y-0 cursor-pointer shadow-md'
+                              : 'border-slate-200 dark:border-slate-800 opacity-70 cursor-default'
+                          }`}
+                        >
+                          <div
+                            className="h-1.5 w-full shrink-0"
+                            style={{ backgroundColor: def.color }}
                           />
-                        ))}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+                          <div className="px-2 pb-1.5 pt-1 flex flex-col justify-between gap-1 flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-1 text-[10px] leading-none font-mono font-extrabold">
+                              <span
+                                className="px-1.5 py-0.5 rounded text-white shadow-xs"
+                                style={{ backgroundColor: def.color }}
+                              >
+                                {def.index}
+                              </span>
+                              <span className="text-slate-600 dark:text-slate-300 tabular-nums">
+                                {isMaxed ? 'MAX' : `Lv ${val}/${MAX_STAT_LEVEL}`}
+                              </span>
+                            </div>
+                            <div className="text-[11px] sm:text-xs font-extrabold leading-tight truncate text-slate-900 dark:text-white">
+                              {def.label}
+                            </div>
+                            <div className="grid grid-cols-7 gap-[2px] w-full h-1.5">
+                              {Array.from({ length: MAX_STAT_LEVEL }, (_, i) => (
+                                <span
+                                  key={i}
+                                  className="rounded-[2px] h-full"
+                                  style={{
+                                    backgroundColor:
+                                      i < val ? def.color : 'rgba(148, 163, 184, 0.35)',
+                                  }}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
 
             {bannerMsg && (
               <div className="px-4 py-1 rounded-lg bg-emerald-600 text-white font-display font-bold text-xs sm:text-sm shadow-lg">
@@ -1188,7 +1465,7 @@ export const GameView: React.FC<GameViewProps> = ({
                   type="button"
                   aria-label="Toggle Chat"
                   onClick={() => setChatOpen((v) => !v)}
-                  className={`w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center ${hudCardClass}`}
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center ${hudCardClass}`}
                 >
                   <MessageSquare className="w-4 h-4" />
                 </button>
@@ -1202,7 +1479,7 @@ export const GameView: React.FC<GameViewProps> = ({
                     audio: { ...prev.audio, masterEnabled: !prev.audio.masterEnabled },
                   }))
                 }
-                className={`w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center ${hudCardClass}`}
+                className={`w-10 h-10 rounded-xl flex items-center justify-center ${hudCardClass}`}
               >
                 {save.audio.masterEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4 text-rose-500" />}
               </button>
@@ -1216,7 +1493,7 @@ export const GameView: React.FC<GameViewProps> = ({
                     document.exitFullscreen?.().catch(() => {});
                   }
                 }}
-                className={`w-8 h-8 sm:w-9 sm:h-9 rounded-lg hidden sm:flex items-center justify-center ${hudCardClass}`}
+                className={`w-10 h-10 rounded-xl hidden sm:flex items-center justify-center ${hudCardClass}`}
               >
                 <Maximize2 className="w-4 h-4" />
               </button>
@@ -1224,7 +1501,7 @@ export const GameView: React.FC<GameViewProps> = ({
                 type="button"
                 aria-label="Pause Game"
                 onClick={() => setGameState((prev) => (prev === 'playing' ? 'paused' : 'playing'))}
-                className={`w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center ${hudCardClass}`}
+                className={`w-10 h-10 rounded-xl flex items-center justify-center ${hudCardClass}`}
               >
                 <Pause className="w-4 h-4" />
               </button>
@@ -1286,17 +1563,64 @@ export const GameView: React.FC<GameViewProps> = ({
           </div>
         </div>
 
-        {/* BOTTOM ROW: Centered Player Health / Level / Score + Right Minimap */}
-        <div className="flex items-end justify-between gap-3">
-          <div className="hidden sm:block sm:w-[132px]" />
+        {/* BOTTOM ROW: Active Abilities + Centered Player Health / Level / Score + Right Minimap */}
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 sm:gap-3">
+          {hud.alive && hud.activeAbilities.length > 0 ? (
+            <div className="flex flex-wrap sm:flex-col gap-1.5 sm:w-[152px] items-start justify-center sm:justify-start">
+              {hud.activeAbilities.map((ab, idx) => {
+                const ready = ab.cooldownLeft <= 0.05;
+                return (
+                  <button
+                    key={ab.id}
+                    type="button"
+                    disabled={!ready}
+                    onClick={() => {
+                      if (online && mpClient) {
+                        mpClient.triggerAbility(ab.id);
+                      } else if (engineRef.current && playerIdRef.current) {
+                        if (engineRef.current.triggerTankAbility(playerIdRef.current, ab.id)) {
+                          syncHudFromEngine();
+                        }
+                      }
+                    }}
+                    className={`pointer-events-auto h-11 px-3 rounded-xl border-2 text-xs font-bold flex items-center gap-2 shadow-lg transition-all ${
+                      ready
+                        ? 'bg-white/95 dark:bg-slate-900/95 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white hover:-translate-y-0.5 cursor-pointer'
+                        : 'bg-white/75 dark:bg-slate-950/75 border-slate-200 dark:border-slate-800 text-slate-400 cursor-default'
+                    }`}
+                  >
+                    <span
+                      className="w-5 h-5 rounded-md flex items-center justify-center text-white font-mono text-[10px] font-extrabold shrink-0"
+                      style={{ backgroundColor: ab.color }}
+                    >
+                      {idx === 0 ? 'Q' : idx + 1}
+                    </span>
+                    <span className="truncate">{ab.label}</span>
+                    {!ready && (
+                      <span className="font-mono text-[10px] tabular-nums">
+                        {ab.cooldownLeft.toFixed(1)}s
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="hidden sm:block sm:w-[152px]" />
+          )}
 
           {/* Bottom-Center: Player Health, Level, XP & Score Bar */}
           <div className={`pointer-events-auto flex flex-col items-center gap-1.5 w-full max-w-sm mx-auto rounded-xl px-3 py-2 ${hudCardClass}`}>
-            <div className="flex items-center justify-between w-full text-xs font-bold px-0.5">
-              <span>
-                Level {hud.level} · {hud.className}
+            <div className="flex items-center justify-between w-full text-xs font-bold px-0.5 gap-2">
+              <span className="truncate">
+                Lv {hud.level}/{hud.effectiveLevelLimit} · {hud.className}
+                {hud.autoExpandedLevelLimit && (
+                  <span className="ml-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400" title={`Auto-expanded from Lv ${hud.configuredLevelLimit} for custom tanks`}>
+                    (auto)
+                  </span>
+                )}
               </span>
-              <span className="font-mono tabular-nums">
+              <span className="font-mono tabular-nums shrink-0">
                 Score {hud.score.toLocaleString()} · Kills {hud.kills}
               </span>
             </div>
@@ -1356,9 +1680,14 @@ export const GameView: React.FC<GameViewProps> = ({
             currentClassId={hud.classId}
             playerLevel={hud.level}
             teamColor={save.selectedColor}
-            customTanks={save.customTanks}
+            customTanks={
+              mode === 'sandbox' || mode === 'test_arena' || onlineArenaConfig?.allowCustomTanks
+                ? save.customTanks
+                : []
+            }
             canSelect={hud.alive}
-            sandboxBypass={mode === 'sandbox' && !online}
+            sandboxBypass={(mode === 'sandbox' && !online) || isOnlineAdminDrawer}
+            startingTreeRootId={hud.startingTreeRootId}
             onSelectClass={(classId) => {
               handleEvolve(classId);
               setUpgradeTreeOpen(false);
@@ -1414,23 +1743,161 @@ export const GameView: React.FC<GameViewProps> = ({
         </div>
       )}
 
-      {/* Sandbox Control Drawer */}
-      {mode === 'sandbox' && sandboxOpen && (
-        <aside className="fixed left-3 top-14 z-30 w-80 max-h-[78vh] overflow-y-auto bg-white/95 dark:bg-slate-950/95 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-2xl p-4 shadow-2xl flex flex-col gap-3.5 text-xs">
+      {/* Sandbox / Admin Mode Control Drawer */}
+      {canOpenAdminOrSandbox && sandboxOpen && (
+        <aside className="fixed left-3 top-14 z-30 w-80 max-h-[80vh] overflow-y-auto bg-white/95 dark:bg-slate-950/95 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-2xl p-4 shadow-2xl flex flex-col gap-3.5 text-xs">
           <div className="flex items-center justify-between">
-            <h3 className="font-display font-bold text-sm">Sandbox</h3>
-            <button type="button" onClick={() => setSandboxOpen(false)} className="text-slate-500 hover:text-slate-900 dark:hover:text-white">
+            <h3 className="font-display font-bold text-sm flex items-center gap-1.5">
+              {isOnlineAdminDrawer && <Shield className="w-4 h-4 text-amber-500" />}
+              <span>{isOnlineAdminDrawer ? 'Admin Mode' : 'Sandbox'}</span>
+            </h3>
+            <button type="button" onClick={() => setSandboxOpen(false)} className="text-slate-500 hover:text-slate-900 dark:hover:text-white p-1">
               <X className="w-4 h-4" />
             </button>
           </div>
 
-          {/* Sandbox Bot Count Slider (0 Default) */}
+          {/* Sandbox Abilities Grid (Offline Sandbox & Online Admin Mode) */}
+          {(!online || isOnlineAdminDrawer) && (
+            <div>
+              <div className="text-slate-500 dark:text-slate-400 font-semibold mb-1.5 flex items-center gap-1">
+                <Zap className="w-3.5 h-3.5 text-sky-500" />
+                <span>Abilities</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'trigger_ability', abilityType: 'explosion' });
+                    } else {
+                      sandboxMutate((eng, p) => {
+                        if (p) eng.triggerSandboxAbility(p.id, 'explosion');
+                      });
+                    }
+                  }}
+                  className="py-2 px-2 rounded-lg bg-blue-500/20 border border-blue-500/45 text-blue-700 dark:text-blue-200 hover:bg-blue-500/30 font-bold"
+                >
+                  Blue Explosion
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'trigger_ability', abilityType: 'healing_aura' });
+                    } else {
+                      sandboxMutate((eng, p) => {
+                        if (p) eng.triggerSandboxAbility(p.id, 'healing_aura');
+                      });
+                    }
+                  }}
+                  className="py-2 px-2 rounded-lg bg-emerald-500/20 border border-emerald-500/45 text-emerald-700 dark:text-emerald-200 hover:bg-emerald-500/30 font-bold"
+                >
+                  Healing Pulse
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'trigger_ability', abilityType: 'poison' });
+                    } else {
+                      sandboxMutate((eng, p) => {
+                        if (p) eng.triggerSandboxAbility(p.id, 'poison');
+                      });
+                    }
+                  }}
+                  className="py-2 px-2 rounded-lg bg-lime-500/20 border border-lime-500/45 text-lime-700 dark:text-lime-200 hover:bg-lime-500/30 font-bold"
+                >
+                  Poison Nova
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'trigger_ability', abilityType: 'homing' });
+                    } else {
+                      sandboxMutate((eng, p) => {
+                        if (p) eng.triggerSandboxAbility(p.id, 'homing');
+                      });
+                    }
+                  }}
+                  className="py-2 px-2 rounded-lg bg-purple-500/20 border border-purple-500/45 text-purple-700 dark:text-purple-200 hover:bg-purple-500/30 font-bold"
+                >
+                  Homing Volley
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'spawn_ally' });
+                    } else {
+                      sandboxMutate((eng, p) => {
+                        if (p) eng.spawnFriendlyBot(p.teamId, p.teamColor, p.x + 110, p.y, true);
+                      });
+                    }
+                  }}
+                  className="py-2 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold"
+                >
+                  + Friendly Ally
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'heal_full' });
+                    } else {
+                      sandboxMutate((_eng, p) => {
+                        if (p) {
+                          p.hp = p.maxHp;
+                          p.poisonTimer = 0;
+                        }
+                      });
+                    }
+                  }}
+                  className="py-2 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold"
+                >
+                  Heal Full
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'clear_shapes' });
+                    } else {
+                      sandboxMutate((eng) => {
+                        eng.shapes = [];
+                      });
+                    }
+                  }}
+                  className="py-2 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold"
+                >
+                  Clear Shapes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'clear_projectiles' });
+                    } else {
+                      sandboxMutate((eng) => {
+                        for (const pr of eng.projectiles) pr.active = false;
+                      });
+                    }
+                  }}
+                  className="py-2 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold"
+                >
+                  Clear Shots
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Sandbox Bot Count Slider */}
           <div className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between font-semibold mb-1.5">
               <span>Bots</span>
               <span className="font-mono font-bold text-sky-600 dark:text-sky-400">{hud.botCount}</span>
             </div>
-            {!online || onlineIsOwner ? (
+            {!online || isOwnerLive || isAdminLive ? (
               <>
                 <input
                   type="range"
@@ -1467,44 +1934,158 @@ export const GameView: React.FC<GameViewProps> = ({
               </>
             ) : (
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Only the host can change bots in this room.
+                Only the host or admins can change bots in this room.
               </p>
             )}
           </div>
 
-          {!online && (
+          {(!online || isOnlineAdminDrawer) && (
             <>
-              <div>
-                <div className="text-slate-500 dark:text-slate-400 font-semibold mb-1.5">Level</div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[1, 15, 30, 45].map((lv) => (
+              <div className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col gap-2">
+                <div className="flex items-center justify-between font-semibold">
+                  <span>Level Limit</span>
+                  <span className="font-mono font-bold text-sky-600 dark:text-sky-400">
+                    Lv {hud.effectiveLevelLimit}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {LEVEL_LIMIT_PRESETS.map((preset) => (
                     <button
-                      key={lv}
+                      key={preset}
                       type="button"
-                      onClick={() =>
-                        sandboxMutate((eng, p) => {
-                          if (!p) return;
-                          setTankLevelDirectly(p, lv, getTankClass(p.classId, eng.customTanks, p.customConfig));
-                        })
-                      }
-                      className="py-1.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-mono font-bold"
+                      onClick={() => {
+                        if (online && mpClient) {
+                          mpClient.setLevelLimit(preset);
+                        } else {
+                          onUpdateSave((prev) => ({ ...prev, sandboxConfiguredLevelLimit: preset }));
+                          sandboxMutate((eng) => {
+                            eng.recalculateLevelLimits(preset);
+                          });
+                        }
+                      }}
+                      className={`px-2 py-1 rounded font-mono text-[10px] font-bold border ${
+                        hud.configuredLevelLimit === preset
+                          ? 'bg-sky-500 text-white border-sky-500'
+                          : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700'
+                      }`}
                     >
-                      Lv {lv}
+                      {preset}
                     </button>
                   ))}
                 </div>
+                <input
+                  type="range"
+                  aria-label="Configured Level Limit"
+                  min={15}
+                  max={200}
+                  step={1}
+                  value={Math.min(200, hud.configuredLevelLimit)}
+                  onChange={(e) => {
+                    const nextCap = Number(e.target.value);
+                    if (online && mpClient) {
+                      mpClient.setLevelLimit(nextCap);
+                    } else {
+                      onUpdateSave((prev) => ({ ...prev, sandboxConfiguredLevelLimit: nextCap }));
+                      sandboxMutate((eng) => {
+                        eng.recalculateLevelLimits(nextCap);
+                      });
+                    }
+                  }}
+                  className="w-full accent-sky-500"
+                />
+                {!online && mode === 'sandbox' && (
+                  <div className="flex flex-wrap gap-2 text-[11px]">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={save.sandboxLevelCapEnabled !== false}
+                        onChange={(e) => {
+                          const enabled = e.target.checked;
+                          onUpdateSave((prev) => ({ ...prev, sandboxLevelCapEnabled: enabled }));
+                          sandboxMutate((eng) => {
+                            eng.config.levelCapEnabled = enabled;
+                            eng.recalculateLevelLimits();
+                          });
+                        }}
+                        className="accent-sky-500"
+                      />
+                      <span>Cap Enabled</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(save.sandboxInstantMax)}
+                        onChange={(e) => {
+                          const instant = e.target.checked;
+                          onUpdateSave((prev) => ({ ...prev, sandboxInstantMax: instant }));
+                          sandboxMutate((eng) => {
+                            eng.config.instantMaxLevel = instant;
+                          });
+                        }}
+                        className="accent-sky-500"
+                      />
+                      <span>Instant Max</span>
+                    </label>
+                  </div>
+                )}
+                {hud.autoExpandedLevelLimit && (
+                  <div className="text-[10px] text-amber-700 dark:text-amber-300 font-medium">
+                    Auto-expanded from {hud.configuredLevelLimit} to {hud.effectiveLevelLimit} for custom tanks.
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 font-semibold mb-1.5">
+                  <span>Set Level</span>
+                  <span className="font-mono text-[10px]">max {hud.effectiveLevelLimit}</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[1, 15, 30, 45, 60, 75, 90, 120]
+                    .filter((lv) => lv <= Math.max(45, hud.effectiveLevelLimit))
+                    .map((lv) => (
+                      <button
+                        key={lv}
+                        type="button"
+                        onClick={() => {
+                          const clamped = Math.min(hud.effectiveLevelLimit, lv);
+                          if (isOnlineAdminDrawer && mpClient) {
+                            mpClient.adminAction({ action: 'set_level', level: clamped });
+                          } else {
+                            sandboxMutate((eng, p) => {
+                              if (!p) return;
+                              setTankLevelDirectly(
+                                p,
+                                clamped,
+                                getTankClass(p.classId, eng.customTanks, p.customConfig),
+                                eng.effectiveLevelLimit,
+                              );
+                            });
+                          }
+                        }}
+                        className="py-1.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-mono font-bold"
+                      >
+                        Lv {lv}
+                      </button>
+                    ))}
+                </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    sandboxMutate((eng, p) => {
-                      if (!p) return;
-                      const cls = getTankClass(p.classId, eng.customTanks, p.customConfig);
-                      p.upgradePoints = 56;
-                      for (const def of STAT_DEFINITIONS) {
-                        while (p.stats[def.key] < 7) upgradeTankStat(p, def.key, cls);
-                      }
-                    })
-                  }
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'max_stats' });
+                    } else {
+                      sandboxMutate((eng, p) => {
+                        if (!p) return;
+                        const cls = getTankClass(p.classId, eng.customTanks, p.customConfig);
+                        const defs = cls.isHealer ? HEALER_STAT_DEFINITIONS : STAT_DEFINITIONS;
+                        p.upgradePoints = 56;
+                        for (const def of defs) {
+                          while (p.stats[def.key] < 7) upgradeTankStat(p, def.key, cls);
+                        }
+                      });
+                    }
+                  }}
                   className="mt-1.5 w-full py-1.5 rounded bg-amber-500/20 border border-amber-500/50 text-amber-700 dark:text-amber-300 font-bold hover:bg-amber-500/30"
                 >
                   Max All Stats
@@ -1515,7 +2096,13 @@ export const GameView: React.FC<GameViewProps> = ({
                 <div className="text-slate-500 dark:text-slate-400 font-semibold mb-1.5">Tank</div>
                 <select
                   value={hud.classId}
-                  onChange={(e) => handleEvolve(e.target.value)}
+                  onChange={(e) => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'evolve_tank', classId: e.target.value });
+                    } else {
+                      handleEvolve(e.target.value);
+                    }
+                  }}
                   className="w-full h-9 px-2.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   {ALL_TANK_LIST.map((t) => (
@@ -1523,51 +2110,54 @@ export const GameView: React.FC<GameViewProps> = ({
                       {t.name} (Tier {t.tier})
                     </option>
                   ))}
-                  {save.customTanks.map((ct) => (
-                    <option key={ct.id} value={ct.id}>
-                      [Custom] {ct.name}
-                    </option>
-                  ))}
+                  {!online &&
+                    save.customTanks.map((ct) => (
+                      <option key={ct.id} value={ct.id}>
+                        [Custom] {ct.name}
+                      </option>
+                    ))}
                 </select>
               </div>
 
-              <div>
-                <div className="text-slate-500 dark:text-slate-400 font-semibold mb-1.5">Shape Settings</div>
-                <select
-                  value={save.ui.shapePreset}
-                  onChange={(e) =>
-                    onUpdateSave((prev) => ({
-                      ...prev,
-                      ui: { ...prev.ui, shapePreset: e.target.value as ShapeSpawnPreset },
-                    }))
-                  }
-                  className="w-full h-8 px-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 mb-2"
-                >
-                  {(Object.keys(SHAPE_PRESET_LABELS) as ShapeSpawnPreset[]).map((preset) => (
-                    <option key={preset} value={preset}>
-                      Shapes: {SHAPE_PRESET_LABELS[preset]}
-                    </option>
-                  ))}
-                </select>
-                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                  <span>Rare Shapes</span>
-                  <span className="font-mono font-bold">{save.ui.rareShapeMultiplier.toFixed(1)}x</span>
+              {!online && (
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400 font-semibold mb-1.5">Shape Settings</div>
+                  <select
+                    value={save.ui.shapePreset}
+                    onChange={(e) =>
+                      onUpdateSave((prev) => ({
+                        ...prev,
+                        ui: { ...prev.ui, shapePreset: e.target.value as ShapeSpawnPreset },
+                      }))
+                    }
+                    className="w-full h-8 px-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 mb-2"
+                  >
+                    {(Object.keys(SHAPE_PRESET_LABELS) as ShapeSpawnPreset[]).map((preset) => (
+                      <option key={preset} value={preset}>
+                        Shapes: {SHAPE_PRESET_LABELS[preset]}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                    <span>Rare Shapes</span>
+                    <span className="font-mono font-bold">{save.ui.rareShapeMultiplier.toFixed(1)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={4}
+                    step={0.5}
+                    value={save.ui.rareShapeMultiplier}
+                    onChange={(e) =>
+                      onUpdateSave((prev) => ({
+                        ...prev,
+                        ui: { ...prev.ui, rareShapeMultiplier: Number(e.target.value) },
+                      }))
+                    }
+                    className="w-full accent-sky-500"
+                  />
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={4}
-                  step={0.5}
-                  value={save.ui.rareShapeMultiplier}
-                  onChange={(e) =>
-                    onUpdateSave((prev) => ({
-                      ...prev,
-                      ui: { ...prev.ui, rareShapeMultiplier: Number(e.target.value) },
-                    }))
-                  }
-                  className="w-full accent-sky-500"
-                />
-              </div>
+              )}
 
               <div>
                 <div className="text-slate-500 dark:text-slate-400 font-semibold mb-1.5">Spawn Shapes</div>
@@ -1576,13 +2166,17 @@ export const GameView: React.FC<GameViewProps> = ({
                     <button
                       key={kind}
                       type="button"
-                      onClick={() =>
-                        sandboxMutate((eng, p) => {
-                          const sx = p ? p.x + 180 : eng.config.width / 2;
-                          const sy = p ? p.y : eng.config.height / 2;
-                          eng.spawnRandomShape(kind, sx, sy);
-                        })
-                      }
+                      onClick={() => {
+                        if (isOnlineAdminDrawer && mpClient) {
+                          mpClient.adminAction({ action: 'spawn_shape', kind });
+                        } else {
+                          sandboxMutate((eng, p) => {
+                            const sx = p ? p.x + 180 : eng.config.width / 2;
+                            const sy = p ? p.y : eng.config.height / 2;
+                            eng.spawnRandomShape(kind, sx, sy);
+                          });
+                        }
+                      }}
                       className="py-1.5 px-2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-medium flex items-center gap-1.5 truncate"
                     >
                       <span
@@ -1602,11 +2196,15 @@ export const GameView: React.FC<GameViewProps> = ({
                     <button
                       key={bt}
                       type="button"
-                      onClick={() =>
-                        sandboxMutate((eng, p) => {
-                          eng.spawnBoss(bt, (p?.x ?? eng.config.width / 2) + 380, p?.y ?? eng.config.height / 2);
-                        })
-                      }
+                      onClick={() => {
+                        if (isOnlineAdminDrawer && mpClient) {
+                          mpClient.adminAction({ action: 'spawn_boss', bossType: bt });
+                        } else {
+                          sandboxMutate((eng, p) => {
+                            eng.spawnBoss(bt, (p?.x ?? eng.config.width / 2) + 380, p?.y ?? eng.config.height / 2);
+                          });
+                        }
+                      }}
                       className="py-1.5 px-2 rounded bg-rose-500/15 border border-rose-500/40 text-rose-700 dark:text-rose-200 hover:bg-rose-500/25 truncate"
                     >
                       + {BOSS_SPECS[bt].name}
@@ -1621,21 +2219,25 @@ export const GameView: React.FC<GameViewProps> = ({
                   <button
                     type="button"
                     data-testid="sandbox-god-mode-btn"
-                    onClick={() =>
-                      sandboxMutate((_eng, p) => {
-                        const next = !sandboxCheatsRef.current.godMode;
-                        sandboxCheatsRef.current.godMode = next;
-                        if (p) {
-                          p.godMode = next;
-                          p.invincibleTimer = next ? 99999 : 0;
-                          if (next) {
-                            p.hp = p.maxHp;
-                            p.kbVx = 0;
-                            p.kbVy = 0;
+                    onClick={() => {
+                      if (isOnlineAdminDrawer && mpClient) {
+                        mpClient.adminAction({ action: 'toggle_god' });
+                      } else {
+                        sandboxMutate((_eng, p) => {
+                          const next = !sandboxCheatsRef.current.godMode;
+                          sandboxCheatsRef.current.godMode = next;
+                          if (p) {
+                            p.godMode = next;
+                            p.invincibleTimer = next ? 99999 : 0;
+                            if (next) {
+                              p.hp = p.maxHp;
+                              p.kbVx = 0;
+                              p.kbVy = 0;
+                            }
                           }
-                        }
-                      })
-                    }
+                        });
+                      }
+                    }}
                     className={`py-1.5 px-2 rounded font-semibold ${
                       hud.invincible ? 'bg-sky-500 text-white' : 'bg-slate-100 dark:bg-slate-800'
                     }`}
@@ -1646,18 +2248,20 @@ export const GameView: React.FC<GameViewProps> = ({
                   <button
                     type="button"
                     data-testid="sandbox-infinite-hp-btn"
-                    onClick={() =>
-                      sandboxMutate((_eng, p) => {
-                        const next = !sandboxCheatsRef.current.infiniteHp;
-                        sandboxCheatsRef.current.infiniteHp = next;
-                        if (p) {
-                          p.infiniteHp = next;
-                          if (next) {
-                            p.hp = p.maxHp;
+                    onClick={() => {
+                      if (isOnlineAdminDrawer && mpClient) {
+                        mpClient.adminAction({ action: 'toggle_inf_hp' });
+                      } else {
+                        sandboxMutate((_eng, p) => {
+                          const next = !sandboxCheatsRef.current.infiniteHp;
+                          sandboxCheatsRef.current.infiniteHp = next;
+                          if (p) {
+                            p.infiniteHp = next;
+                            if (next) p.hp = p.maxHp;
                           }
-                        }
-                      })
-                    }
+                        });
+                      }
+                    }}
                     className={`py-1.5 px-2 rounded font-semibold ${
                       hud.infiniteHp ? 'bg-emerald-500 text-white' : 'bg-slate-100 dark:bg-slate-800'
                     }`}
@@ -1667,13 +2271,17 @@ export const GameView: React.FC<GameViewProps> = ({
                   <button
                     type="button"
                     data-testid="sandbox-fast-reload-btn"
-                    onClick={() =>
-                      sandboxMutate((_eng, p) => {
-                        const next = !sandboxCheatsRef.current.infiniteAmmo;
-                        sandboxCheatsRef.current.infiniteAmmo = next;
-                        if (p) p.infiniteAmmo = next;
-                      })
-                    }
+                    onClick={() => {
+                      if (isOnlineAdminDrawer && mpClient) {
+                        mpClient.adminAction({ action: 'toggle_fast_reload' });
+                      } else {
+                        sandboxMutate((_eng, p) => {
+                          const next = !sandboxCheatsRef.current.infiniteAmmo;
+                          sandboxCheatsRef.current.infiniteAmmo = next;
+                          if (p) p.infiniteAmmo = next;
+                        });
+                      }
+                    }}
                     className={`py-1.5 px-2 rounded font-semibold ${
                       hud.infiniteAmmo ? 'bg-amber-500 text-slate-950' : 'bg-slate-100 dark:bg-slate-800'
                     }`}
@@ -1682,7 +2290,13 @@ export const GameView: React.FC<GameViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleSandboxBotCountChange(hud.botCount + 1)}
+                    onClick={() => {
+                      if (isOnlineAdminDrawer && mpClient) {
+                        mpClient.adminAction({ action: 'spawn_bot' });
+                      } else {
+                        handleSandboxBotCountChange(hud.botCount + 1);
+                      }
+                    }}
                     className="py-1.5 px-2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold"
                   >
                     +1 Bot
@@ -1697,11 +2311,15 @@ export const GameView: React.FC<GameViewProps> = ({
                     <button
                       key={spd}
                       type="button"
-                      onClick={() =>
-                        sandboxMutate((eng) => {
-                          eng.gameSpeed = spd;
-                        })
-                      }
+                      onClick={() => {
+                        if (isOnlineAdminDrawer && mpClient) {
+                          mpClient.adminAction({ action: 'set_speed', speed: spd });
+                        } else {
+                          sandboxMutate((eng) => {
+                            eng.gameSpeed = spd;
+                          });
+                        }
+                      }}
                       className={`flex-1 py-1.5 rounded font-mono font-bold ${
                         hud.gameSpeed === spd ? 'bg-sky-500 text-white' : 'bg-slate-100 dark:bg-slate-800'
                       }`}
@@ -1711,51 +2329,57 @@ export const GameView: React.FC<GameViewProps> = ({
                     </button>
                   ))}
                 </div>
-                <select
-                  value={save.ui.mapTheme}
-                  onChange={(e) =>
-                    onUpdateSave((prev) => ({
-                      ...prev,
-                      ui: { ...prev.ui, mapTheme: e.target.value as MapTheme },
-                    }))
-                  }
-                  className="w-full h-8 px-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 mb-2"
-                >
-                  {(Object.keys(MAP_THEMES) as MapTheme[]).map((theme) => (
-                    <option key={theme} value={theme}>
-                      Map: {MAP_THEMES[theme].name}
-                    </option>
-                  ))}
-                </select>
+                {!online && (
+                  <select
+                    value={save.ui.mapTheme}
+                    onChange={(e) =>
+                      onUpdateSave((prev) => ({
+                        ...prev,
+                        ui: { ...prev.ui, mapTheme: e.target.value as MapTheme },
+                      }))
+                    }
+                    className="w-full h-8 px-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 mb-2"
+                  >
+                    {(Object.keys(MAP_THEMES) as MapTheme[]).map((theme) => (
+                      <option key={theme} value={theme}>
+                        Map: {MAP_THEMES[theme].name}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <button
                   type="button"
-                  onClick={() =>
-                    sandboxMutate((eng) => {
-                      eng.config.botCount = Math.max(0, Math.min(25, saveRef.current.sandboxBotCount ?? 0));
-                      eng.initializeWorld(true);
-                      const startId = saveRef.current.selectedTankId;
-                      const p = eng.spawnPlayer(
-                        saveRef.current.playerName,
-                        startId,
-                        saveRef.current.selectedColor,
-                        saveRef.current.customTanks.find((t) => t.id === startId),
-                      );
-                      if (sandboxCheatsRef.current.godMode) {
-                        p.godMode = true;
-                        p.invincibleTimer = 99999;
-                      }
-                      if (sandboxCheatsRef.current.infiniteHp) {
-                        p.infiniteHp = true;
-                      }
-                      if (sandboxCheatsRef.current.infiniteAmmo) {
-                        p.infiniteAmmo = true;
-                      }
-                      if (p.godMode || p.infiniteHp) {
-                        p.hp = p.maxHp;
-                      }
-                      playerIdRef.current = p.id;
-                    })
-                  }
+                  onClick={() => {
+                    if (isOnlineAdminDrawer && mpClient) {
+                      mpClient.adminAction({ action: 'reset_arena' });
+                    } else {
+                      sandboxMutate((eng) => {
+                        eng.config.botCount = Math.max(0, Math.min(25, saveRef.current.sandboxBotCount ?? 0));
+                        eng.initializeWorld(true);
+                        const startId = testTankConfig ? testTankConfig.id : (startingTankId || 'tank');
+                        const p = eng.spawnPlayer(
+                          saveRef.current.playerName,
+                          startId,
+                          saveRef.current.selectedColor,
+                          testTankConfig ?? saveRef.current.customTanks.find((t) => t.id === startId),
+                        );
+                        if (sandboxCheatsRef.current.godMode) {
+                          p.godMode = true;
+                          p.invincibleTimer = 99999;
+                        }
+                        if (sandboxCheatsRef.current.infiniteHp) {
+                          p.infiniteHp = true;
+                        }
+                        if (sandboxCheatsRef.current.infiniteAmmo) {
+                          p.infiniteAmmo = true;
+                        }
+                        if (p.godMode || p.infiniteHp) {
+                          p.hp = p.maxHp;
+                        }
+                        playerIdRef.current = p.id;
+                      });
+                    }
+                  }}
                   className="w-full py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center justify-center gap-1"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -1763,6 +2387,84 @@ export const GameView: React.FC<GameViewProps> = ({
                 </button>
               </div>
             </>
+          )}
+
+          {/* Online Players & Moderation Section (Owner & Admins in custom hosted lobbies) */}
+          {isOnlineAdminDrawer && mpClient && (
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-col gap-2">
+              <div className="text-slate-500 dark:text-slate-400 font-semibold">
+                Players & Moderation ({lobbyPlayersLive.length})
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {lobbyPlayersLive.map((lp) => {
+                  const isMe = lp.id === mpClient.clientId;
+                  const canModerate = !isMe && !lp.isOwner && (isOwnerLive || !lp.isAdmin);
+                  return (
+                    <div
+                      key={lp.id}
+                      className="p-2 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col gap-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold truncate">{lp.name}</span>
+                        <span className="text-[10px] font-bold text-slate-500 shrink-0">
+                          {lp.isOwner ? 'Host' : lp.isAdmin ? 'Admin' : isMe ? 'You' : 'Player'}
+                        </span>
+                      </div>
+                      {canModerate && (
+                        <div className="flex flex-wrap gap-1">
+                          {isOwnerLive && (
+                            <button
+                              type="button"
+                              onClick={() => mpClient.setAdmin(lp.id, !lp.isAdmin)}
+                              className="px-2 py-1 rounded bg-sky-500/20 text-sky-700 dark:text-sky-200 font-bold text-[10px]"
+                            >
+                              {lp.isAdmin ? 'Remove Admin' : 'Make Admin'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => mpClient.kickPlayer(lp.id)}
+                            className="px-2 py-1 rounded bg-amber-500/20 text-amber-700 dark:text-amber-200 font-bold text-[10px] flex items-center gap-0.5"
+                          >
+                            <UserX className="w-3 h-3" /> Kick
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => mpClient.banPlayer(lp.id)}
+                            className="px-2 py-1 rounded bg-rose-500/20 text-rose-700 dark:text-rose-200 font-bold text-[10px] flex items-center gap-0.5"
+                          >
+                            <Ban className="w-3 h-3" /> Ban
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {bannedPlayersLive.length > 0 && (
+                <div className="pt-1 flex flex-col gap-1">
+                  <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                    Banned ({bannedPlayersLive.length})
+                  </div>
+                  {bannedPlayersLive.map((bp) => (
+                    <div
+                      key={bp.id}
+                      className="flex items-center justify-between px-2 py-1.5 rounded bg-rose-500/10 border border-rose-500/25"
+                    >
+                      <span className="truncate font-semibold">{bp.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => mpClient.unbanPlayer(bp.id)}
+                        className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[10px] font-bold"
+                      >
+                        Unban
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </aside>
       )}
@@ -1812,6 +2514,14 @@ export const GameView: React.FC<GameViewProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="h-10 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-sm font-semibold flex items-center justify-center gap-2"
+              >
+                <Settings className="w-4 h-4" />
+                <span>Settings</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => {
                   if (online && mpClient) mpClient.leaveLobby();
                   if (onReturnToEditor && mode === 'test_arena') onReturnToEditor();
@@ -1823,6 +2533,18 @@ export const GameView: React.FC<GameViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* In-Game Settings Overlay (opened from Pause menu) */}
+      {settingsOpen && (
+        <div className="fixed inset-0 z-50 overflow-y-auto">
+          <SettingsModal
+            save={save}
+            onUpdateSave={onUpdateSave}
+            onBack={() => setSettingsOpen(false)}
+            backLabel="Back"
+          />
         </div>
       )}
 

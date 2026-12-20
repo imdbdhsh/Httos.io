@@ -14,9 +14,10 @@ interface SettingsModalProps {
   save: PlayerSaveData;
   onUpdateSave: (updater: (prev: PlayerSaveData) => PlayerSaveData) => void;
   onBack: () => void;
+  backLabel?: string;
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ save, onUpdateSave, onBack }) => {
+export const SettingsModal: React.FC<SettingsModalProps> = ({ save, onUpdateSave, onBack, backLabel = 'Menu' }) => {
   const [tab, setTab] = useState<'graphics' | 'controls' | 'audio' | 'save'>('graphics');
   const [backupText, setBackupText] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
@@ -55,7 +56,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ save, onUpdateSave
             className="h-9 px-3 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-sm font-semibold flex items-center gap-1.5 border border-slate-200 dark:border-slate-700"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>Menu</span>
+            <span>{backLabel}</span>
           </button>
           <h1 className="font-display text-xl font-bold">Settings</h1>
         </div>
@@ -154,13 +155,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ save, onUpdateSave
               <div>
                 <div className="flex justify-between font-semibold mb-1">
                   <span>Resolution Scale</span>
-                  <span className="font-mono text-sky-600 dark:text-sky-300">{Math.round(gfx.renderQuality * 100)}%</span>
+                  <span className="font-mono text-sky-600 dark:text-sky-300">
+                    {gfx.customResolutionEnabled ? 'Custom Res Active' : `${Math.round(gfx.renderQuality * 100)}%`}
+                  </span>
                 </div>
                 <input
                   type="range"
                   min={0.5}
                   max={1.5}
                   step={0.05}
+                  disabled={Boolean(gfx.customResolutionEnabled)}
                   value={gfx.renderQuality}
                   onChange={(e) =>
                     onUpdateSave((p) => ({
@@ -168,13 +172,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ save, onUpdateSave
                       graphics: { ...p.graphics, renderQuality: Number(e.target.value) },
                     }))
                   }
-                  className="w-full accent-sky-500"
+                  className="w-full accent-sky-500 disabled:opacity-40"
                 />
               </div>
 
               <div>
-                <label className="block font-semibold mb-1">FPS Limit</label>
+                <label className="block font-semibold mb-1">FPS Cap</label>
                 <select
+                  aria-label="FPS Cap"
                   value={gfx.fpsLimit}
                   onChange={(e) =>
                     onUpdateSave((p) => ({
@@ -184,17 +189,123 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ save, onUpdateSave
                   }
                   className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
                 >
-                  <option value={0}>Uncapped</option>
+                  <option value={0}>Unlimited</option>
                   <option value={30}>30 FPS</option>
+                  <option value={45}>45 FPS</option>
                   <option value={60}>60 FPS</option>
+                  <option value={90}>90 FPS</option>
                   <option value={120}>120 FPS</option>
+                  <option value={144}>144 FPS</option>
                 </select>
               </div>
+            </div>
+
+            {/* Custom Resolution Controls */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 p-3.5 flex flex-col gap-3 text-xs">
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <div>
+                  <div className="font-bold text-slate-900 dark:text-white">Custom Resolution</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Set exact internal canvas width &amp; height for maximum performance or crispness.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(gfx.customResolutionEnabled)}
+                  onChange={() => toggleGfx('customResolutionEnabled')}
+                  className="accent-sky-500 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              {gfx.customResolutionEnabled && (
+                <div className="flex flex-col gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="flex flex-wrap gap-1.5">
+                    {([
+                      [640, 360],
+                      [854, 480],
+                      [960, 540],
+                      [1280, 720],
+                      [1600, 900],
+                      [1920, 1080],
+                    ] as const).map(([w, h]) => {
+                      const active =
+                        (gfx.customResolutionWidth ?? 1280) === w &&
+                        (gfx.customResolutionHeight ?? 720) === h;
+                      return (
+                        <button
+                          key={`${w}x${h}`}
+                          type="button"
+                          onClick={() =>
+                            onUpdateSave((p) => ({
+                              ...p,
+                              graphics: {
+                                ...p.graphics,
+                                customResolutionWidth: w,
+                                customResolutionHeight: h,
+                              },
+                            }))
+                          }
+                          className={`px-2.5 py-1 rounded-lg font-mono font-bold border ${
+                            active
+                              ? 'bg-sky-500 text-white border-sky-500'
+                              : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 hover:border-sky-400'
+                          }`}
+                        >
+                          {w}×{h}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-semibold mb-1 text-slate-600 dark:text-slate-300">
+                        Width (px)
+                      </label>
+                      <input
+                        type="number"
+                        min={320}
+                        max={3840}
+                        step={10}
+                        value={gfx.customResolutionWidth ?? 1280}
+                        onChange={(e) => {
+                          const v = Math.max(320, Math.min(3840, Math.round(Number(e.target.value) || 1280)));
+                          onUpdateSave((p) => ({
+                            ...p,
+                            graphics: { ...p.graphics, customResolutionWidth: v },
+                          }));
+                        }}
+                        className="w-full h-9 px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1 text-slate-600 dark:text-slate-300">
+                        Height (px)
+                      </label>
+                      <input
+                        type="number"
+                        min={200}
+                        max={2160}
+                        step={10}
+                        value={gfx.customResolutionHeight ?? 720}
+                        onChange={(e) => {
+                          const v = Math.max(200, Math.min(2160, Math.round(Number(e.target.value) || 720)));
+                          onUpdateSave((p) => ({
+                            ...p,
+                            graphics: { ...p.graphics, customResolutionHeight: v },
+                          }));
+                        }}
+                        className="w-full h-9 px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
               {(
                 [
+                  ['lowDetailMode', 'Low Detail Mode'],
                   ['antiAliasing', 'Anti-Aliasing'],
                   ['shadows', 'Shadows'],
                   ['bulletTrails', 'Bullet Trails'],

@@ -2,11 +2,13 @@ import { MAP_THEMES, TEAM_COLORS } from './constants.ts';
 import { darkenHexColor, lerpAngle } from './physics.ts';
 import { getTankClass } from './tanks.ts';
 import type {
+  AreaEffect,
   BarrelConfig,
   BodyShape,
   BossEntity,
   BulletShape,
   ColorblindPattern,
+  DecorativePart,
   GraphicsSettings,
   MapTheme,
   ObstacleEntity,
@@ -15,7 +17,9 @@ import type {
   ShapeEntity,
   TankClassConfig,
   TankEntity,
+  TankTextDecoration,
   TeamColorId,
+  TeamZone,
 } from '../types/game.ts';
 
 export interface CameraState {
@@ -33,6 +37,8 @@ export interface RenderWorldInput {
   obstacles: ObstacleEntity[];
   projectiles: ProjectileEntity[];
   particles?: Particle[];
+  areaEffects?: AreaEffect[];
+  teamZones?: TeamZone[];
   customTanks: TankClassConfig[];
   mapTheme: MapTheme;
   graphics: GraphicsSettings;
@@ -41,6 +47,9 @@ export interface RenderWorldInput {
   camera: CameraState;
   simTime: number;
   interpAlpha?: number;
+  showTeammateNames?: boolean;
+  localTankId?: string;
+  localTeamId?: string;
 }
 
 function getInterpolatedPose(
@@ -289,6 +298,144 @@ export function drawBulletShape(
   }
 }
 
+export function drawDecorativePart(
+  ctx: CanvasRenderingContext2D,
+  part: DecorativePart,
+  scale: number,
+  tankAngle: number,
+): void {
+  if (part.visible === false) return;
+  ctx.save();
+  ctx.rotate(tankAngle);
+  ctx.translate(part.offsetX * scale, part.offsetY * scale);
+  ctx.rotate(part.rotation);
+  if (part.opacity !== undefined && part.opacity < 1) {
+    ctx.globalAlpha *= Math.max(0.05, Math.min(1, part.opacity));
+  }
+  const w = part.width * scale;
+  const h = part.height * scale;
+  const r = Math.max(w, h) * 0.5;
+  ctx.fillStyle = part.color || '#cbd5e1';
+  ctx.strokeStyle = part.strokeColor || '#334155';
+  ctx.lineWidth = Math.max(0, (part.strokeWidth ?? 2) * scale);
+  ctx.lineJoin = 'round';
+
+  if (part.shape === 'rect') {
+    ctx.beginPath();
+    ctx.rect(-w / 2, -h / 2, w, h);
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  } else if (part.shape === 'square') {
+    const s = Math.max(w, h);
+    ctx.beginPath();
+    ctx.rect(-s / 2, -s / 2, s, s);
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  } else if (part.shape === 'ring') {
+    ctx.beginPath();
+    ctx.ellipse(0, 0, Math.max(1, w / 2), Math.max(1, h / 2), 0, 0, Math.PI * 2);
+    ctx.strokeStyle = part.color || part.strokeColor || '#38bdf8';
+    ctx.lineWidth = Math.max(1.5, (part.strokeWidth ?? 3) * scale);
+    ctx.stroke();
+  } else if (part.shape === 'cross') {
+    const armW = Math.max(2 * scale, w * 0.34);
+    const armH = Math.max(2 * scale, h * 0.34);
+    ctx.beginPath();
+    ctx.rect(-armW / 2, -h / 2, armW, h);
+    ctx.rect(-w / 2, -armH / 2, w, armH);
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  } else if (part.shape === 'diamond') {
+    ctx.beginPath();
+    ctx.moveTo(w / 2, 0);
+    ctx.lineTo(0, h / 2);
+    ctx.lineTo(-w / 2, 0);
+    ctx.lineTo(0, -h / 2);
+    ctx.closePath();
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  } else if (part.shape === 'triangle') {
+    drawPolygon(ctx, 0, 0, r, 3, 0);
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  } else if (part.shape === 'pentagon') {
+    drawPolygon(ctx, 0, 0, r, 5, 0);
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  } else if (part.shape === 'hexagon') {
+    drawPolygon(ctx, 0, 0, r, 6, 0);
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  } else if (part.shape === 'star') {
+    drawStar(ctx, 0, 0, r, 5, 0);
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  } else {
+    ctx.beginPath();
+    ctx.ellipse(0, 0, Math.max(1, w / 2), Math.max(1, h / 2), 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (ctx.lineWidth > 0) ctx.stroke();
+  }
+  ctx.restore();
+}
+
+export function drawMedicPlusIcon(
+  ctx: CanvasRenderingContext2D,
+  bodyRadius: number,
+  teamColorFill: string,
+  teamColorStroke: string,
+): void {
+  const badgeR = bodyRadius * 0.56;
+  const armLen = bodyRadius * 0.4;
+  const armThick = Math.max(2.5, bodyRadius * 0.22);
+
+  ctx.save();
+  // Crisp white backing circle so the team-colored "+" always stands out clearly
+  ctx.fillStyle = '#f8fafc';
+  ctx.strokeStyle = teamColorStroke;
+  ctx.lineWidth = Math.max(1.2, bodyRadius * 0.08);
+  ctx.beginPath();
+  ctx.arc(0, 0, badgeR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Team-colored "+" icon right in the center
+  ctx.fillStyle = teamColorFill;
+  ctx.fillRect(-armThick / 2, -armLen, armThick, armLen * 2);
+  ctx.fillRect(-armLen, -armThick / 2, armLen * 2, armThick);
+  ctx.restore();
+}
+
+export function drawTankTextDecorations(
+  ctx: CanvasRenderingContext2D,
+  decorations: TankTextDecoration[] | undefined,
+  scale: number,
+  tankAngle: number,
+): void {
+  if (!decorations || decorations.length === 0) return;
+  ctx.save();
+  ctx.rotate(tankAngle);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const td of decorations) {
+    if (td.visible === false || !td.char) continue;
+    const ch = Array.from(td.char)[0] || '';
+    if (!ch) continue;
+    const fontSize = Math.max(6, (td.size || 18) * scale);
+    ctx.save();
+    ctx.translate(td.x * scale, td.y * scale);
+    if (td.rotation) ctx.rotate(td.rotation);
+    ctx.font = `800 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
+    ctx.lineWidth = Math.max(1.5, fontSize * 0.16);
+    ctx.strokeStyle = 'rgba(2, 6, 23, 0.72)';
+    ctx.fillStyle = td.color || '#ffffff';
+    ctx.strokeText(ch, 0, 0);
+    ctx.fillText(ch, 0, 0);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
 export function drawTankPreview(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -307,7 +454,17 @@ export function drawTankPreview(
   ctx.save();
   ctx.translate(cx, cy);
 
+  const hiddenGroups = new Set((tankClass.layerGroups ?? []).filter((g) => g.visible === false).map((g) => g.id));
+  const sortedParts = [...(tankClass.decorativeParts ?? [])]
+    .filter((p) => p.visible !== false && (!p.groupId || !hiddenGroups.has(p.groupId)))
+    .sort((a, b) => a.zIndex - b.zIndex);
+
+  for (const part of sortedParts) {
+    if (part.zIndex < 0) drawDecorativePart(ctx, part, scale, angle);
+  }
+
   for (const barrel of tankClass.barrels) {
+    if (barrel.visible === false || (barrel.groupId && hiddenGroups.has(barrel.groupId))) continue;
     drawBarrel(ctx, barrel, scale, angle);
     if (selectedBarrelId && barrel.id === selectedBarrelId) {
       ctx.save();
@@ -325,14 +482,27 @@ export function drawTankPreview(
     }
   }
 
-  const col = TEAM_COLORS[teamColor];
-  ctx.fillStyle = tankClass.color || col.fill;
-  ctx.strokeStyle = col.stroke;
-  ctx.lineWidth = Math.max(2, 3 * scale);
-  ctx.lineJoin = 'round';
-  drawTankBodyShape(ctx, tankClass.bodyShape, 0, 0, tankClass.bodySize * scale, angle);
-  ctx.fill();
-  ctx.stroke();
+  if (tankClass.bodyVisible !== false) {
+    const col = TEAM_COLORS[teamColor];
+    ctx.fillStyle = tankClass.color || col.fill;
+    ctx.strokeStyle = col.stroke;
+    ctx.lineWidth = Math.max(2, 3 * scale);
+    ctx.lineJoin = 'round';
+    drawTankBodyShape(ctx, tankClass.bodyShape, 0, 0, tankClass.bodySize * scale, angle);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  if (tankClass.bodyVisible !== false && tankClass.isHealer) {
+    const col = TEAM_COLORS[teamColor];
+    drawMedicPlusIcon(ctx, tankClass.bodySize * scale, col.fill, col.stroke);
+  }
+
+  for (const part of sortedParts) {
+    if (part.zIndex >= 0) drawDecorativePart(ctx, part, scale, angle);
+  }
+
+  drawTankTextDecorations(ctx, tankClass.textDecorations, scale, angle);
 
   ctx.restore();
 }
@@ -374,7 +544,7 @@ export function renderGameWorld(
   ctx.fillRect(0, 0, world.width, world.height);
 
   // Arena grid
-  if (theme.showGrid && gfx.backgroundGrid && !gfx.reduceBackground) {
+  if (theme.showGrid && gfx.backgroundGrid && !gfx.reduceBackground && !gfx.lowDetailMode) {
     const gridStep = 60;
     const startX = Math.max(0, Math.floor(minVisX / gridStep) * gridStep);
     const endX = Math.min(world.width, Math.ceil(maxVisX / gridStep) * gridStep);
@@ -393,6 +563,38 @@ export function renderGameWorld(
       ctx.lineTo(endX, gy);
     }
     ctx.stroke();
+  }
+
+  // Team Spawn Zones (team games only)
+  if (world.teamZones && world.teamZones.length > 0) {
+    for (let i = 0; i < world.teamZones.length; i++) {
+      const z = world.teamZones[i];
+      if (z.x + z.width < minVisX || z.x > maxVisX || z.y + z.height < minVisY || z.y > maxVisY) {
+        continue;
+      }
+      const col = TEAM_COLORS[z.teamColor];
+      ctx.save();
+      ctx.fillStyle = col.fill;
+      ctx.globalAlpha = 0.16;
+      ctx.fillRect(z.x, z.y, z.width, z.height);
+
+      ctx.strokeStyle = col.stroke;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 4;
+      ctx.setLineDash([14, 10]);
+      ctx.strokeRect(z.x + 2, z.y + 2, z.width - 4, z.height - 4);
+      ctx.setLineDash([]);
+
+      if (!gfx.lowDetailMode) {
+        ctx.fillStyle = col.stroke;
+        ctx.globalAlpha = 0.28;
+        ctx.font = 'bold 28px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${col.name.toUpperCase()} BASE`, z.x + z.width / 2, z.y + z.height / 2);
+      }
+      ctx.restore();
+    }
   }
 
   // Arena boundary
@@ -415,6 +617,34 @@ export function renderGameWorld(
     ctx.stroke();
   }
 
+  // Persistent Healing Auras (drawn beneath tanks/shapes for clean layering)
+  for (let i = 0; i < world.tanks.length; i++) {
+    const t = world.tanks[i];
+    if (t.hp <= 0 || !t.activeAuraRadius || t.activeAuraRadius <= 0) continue;
+    const pose = getInterpolatedPose(t, alpha);
+    const r = t.activeAuraRadius;
+    if (pose.x + r < minVisX || pose.x - r > maxVisX || pose.y + r < minVisY || pose.y - r > maxVisY) {
+      continue;
+    }
+    const pulse = 0.94 + Math.sin(world.simTime * 3.2) * 0.06;
+    const color = t.activeAuraColor || '#22c55e';
+    ctx.save();
+    ctx.globalAlpha = 0.16;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(pose.x, pose.y, r * pulse, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.setLineDash([12, 8]);
+    ctx.beginPath();
+    ctx.arc(pose.x, pose.y, r, world.simTime * 0.35, world.simTime * 0.35 + Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // Shapes (with darkened matching outlines + Arras-inspired interior details)
   for (let i = 0; i < world.shapes.length; i++) {
     const s = world.shapes[i];
@@ -422,11 +652,11 @@ export function renderGameWorld(
     if (pose.x + s.radius < minVisX || pose.x - s.radius > maxVisX || pose.y + s.radius < minVisY || pose.y - s.radius > maxVisY) {
       continue;
     }
-    const drawAngle = gfx.shapeAnimations ? pose.angle : 0;
+    const drawAngle = gfx.shapeAnimations && !gfx.lowDetailMode ? pose.angle : 0;
     const outlineColor = darkenHexColor(s.color, 0.22);
-    const strokeW = Math.max(2, Math.min(6, s.radius * 0.14));
+    const strokeW = gfx.lowDetailMode ? 1.5 : Math.max(2, Math.min(6, s.radius * 0.14));
 
-    if (gfx.shadows && !gfx.lowMemoryMode) {
+    if (gfx.shadows && !gfx.lowMemoryMode && !gfx.lowDetailMode) {
       ctx.fillStyle = 'rgba(2, 6, 23, 0.2)';
       drawShapePath(ctx, s, pose.x + 3, pose.y + 4, drawAngle);
       ctx.fill();
@@ -446,7 +676,7 @@ export function renderGameWorld(
       ctx.restore();
     }
 
-    ctx.fillStyle = s.hitFlash > 0 && gfx.damageEffects ? '#ffffff' : s.color;
+    ctx.fillStyle = s.hitFlash > 0 && gfx.damageEffects && !gfx.lowDetailMode ? '#ffffff' : s.color;
     ctx.strokeStyle = outlineColor;
     ctx.lineWidth = strokeW;
     ctx.lineJoin = 'round';
@@ -455,7 +685,7 @@ export function renderGameWorld(
     ctx.stroke();
 
     // Inner facet details for special / high-tier shapes
-    if (s.hitFlash <= 0) {
+    if (s.hitFlash <= 0 && !gfx.lowDetailMode) {
       if (s.kind === 'hexagon' || s.kind === 'heptagon' || s.kind === 'octagon') {
         ctx.save();
         ctx.strokeStyle = outlineColor;
@@ -482,6 +712,17 @@ export function renderGameWorld(
       }
     }
 
+    if (s.poisonTimer && s.poisonTimer > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#84cc16';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.arc(pose.x, pose.y, s.radius + 5, world.simTime * 3, world.simTime * 3 + Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     if (s.hp < s.maxHp) {
       drawHealthBar(ctx, pose.x, pose.y + s.radius + 10, Math.max(24, s.radius * 1.7), 5, s.hp / s.maxHp, '#4ade80');
     }
@@ -502,7 +743,8 @@ export function renderGameWorld(
 
     if (
       (p.trail || (gfx.bulletTrails && (p.type === 'rocket' || p.type === 'missile' || p.speed > 620))) &&
-      !gfx.simplifiedProjectiles
+      !gfx.simplifiedProjectiles &&
+      !gfx.lowDetailMode
     ) {
       ctx.save();
       ctx.strokeStyle = p.color ? p.color : col.glow;
@@ -517,7 +759,7 @@ export function renderGameWorld(
     }
 
     ctx.save();
-    if (gfx.glow && theme.neonGlow) {
+    if (gfx.glow && theme.neonGlow && !gfx.lowDetailMode) {
       ctx.fillStyle = col.glow;
       ctx.beginPath();
       ctx.arc(pose.x, pose.y, p.radius * 1.45, 0, Math.PI * 2);
@@ -528,7 +770,7 @@ export function renderGameWorld(
     ctx.lineWidth = 2.2;
     ctx.lineJoin = 'round';
 
-    if (gfx.simplifiedProjectiles) {
+    if (gfx.simplifiedProjectiles || gfx.lowDetailMode) {
       ctx.beginPath();
       ctx.arc(pose.x, pose.y, p.radius, 0, Math.PI * 2);
       ctx.fill();
@@ -571,6 +813,20 @@ export function renderGameWorld(
       ctx.fill();
       ctx.stroke();
     }
+
+    if (p.isHealing && !gfx.simplifiedProjectiles) {
+      // Crisp white plus sign inside green healing bullets
+      const arm = Math.max(2.5, p.radius * 0.52);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(1.6, p.radius * 0.24);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pose.x - arm, pose.y);
+      ctx.lineTo(pose.x + arm, pose.y);
+      ctx.moveTo(pose.x, pose.y - arm);
+      ctx.lineTo(pose.x, pose.y + arm);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -590,7 +846,60 @@ export function renderGameWorld(
     if (pose.x + tank.radius * 3 < minVisX || pose.x - tank.radius * 3 > maxVisX || pose.y + tank.radius * 3 < minVisY || pose.y - tank.radius * 3 > maxVisY) {
       continue;
     }
-    drawTankEntity(ctx, tank, pose, world.customTanks, gfx, world.colorblindPattern, world.simTime);
+    drawTankEntity(
+      ctx,
+      tank,
+      pose,
+      world.customTanks,
+      gfx,
+      world.colorblindPattern,
+      world.simTime,
+      world.showTeammateNames !== false,
+      world.localTankId,
+      world.localTeamId,
+    );
+  }
+
+  // Area Effects (60% transparent blue explosion circles, healing/poison pulses)
+  if (world.areaEffects && world.areaEffects.length > 0) {
+    for (let i = 0; i < world.areaEffects.length; i++) {
+      const fx = world.areaEffects[i];
+      if (fx.x + fx.maxRadius < minVisX || fx.x - fx.maxRadius > maxVisX || fx.y + fx.maxRadius < minVisY || fx.y - fx.maxRadius > maxVisY) {
+        continue;
+      }
+      const progress = Math.max(0, Math.min(1, fx.age / Math.max(0.01, fx.lifespan)));
+      const fade = 1 - progress * 0.85;
+      ctx.save();
+      if (fx.kind === 'explosion') {
+        // 60% transparent blue circle (0.4 opacity)
+        ctx.fillStyle = fx.color || '#3b82f6';
+        ctx.globalAlpha = 0.4 * fade;
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, fx.radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = 0.72 * fade;
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, fx.radius, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = fx.color;
+        ctx.globalAlpha = fx.alpha * fade;
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, fx.radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = Math.min(0.85, fx.alpha * 1.8) * fade;
+        ctx.strokeStyle = fx.color;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, fx.radius, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
   }
 
   ctx.restore();
@@ -604,6 +913,9 @@ function drawTankEntity(
   gfx: GraphicsSettings,
   colorblindPattern: ColorblindPattern,
   simTime: number,
+  showTeammateNames = true,
+  localTankId?: string,
+  localTeamId?: string,
 ): void {
   const cls = getTankClass(tank.classId, customTanks, tank.customConfig);
   const scale = tank.radius / Math.max(1, cls.bodySize);
@@ -625,26 +937,79 @@ function drawTankEntity(
     ctx.restore();
   }
 
+  if (tank.healFlash && tank.healFlash > 0) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(34, 197, 94, 0.85)';
+    ctx.lineWidth = 3.5;
+    ctx.globalAlpha = Math.min(1, tank.healFlash * 4);
+    ctx.beginPath();
+    ctx.arc(pose.x, pose.y, tank.radius + 6, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (tank.poisonTimer && tank.poisonTimer > 0) {
+    ctx.save();
+    ctx.strokeStyle = '#84cc16';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.arc(pose.x, pose.y, tank.radius + 7, simTime * 3.5, simTime * 3.5 + Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   ctx.save();
   ctx.translate(pose.x, pose.y);
 
-  if (gfx.shadows && !gfx.lowMemoryMode) {
+  if (gfx.shadows && !gfx.lowMemoryMode && !gfx.lowDetailMode) {
     ctx.fillStyle = 'rgba(2, 6, 23, 0.22)';
     drawTankBodyShape(ctx, cls.bodyShape, 3, 4, tank.radius, pose.angle);
     ctx.fill();
   }
 
-  for (let i = 0; i < cls.barrels.length; i++) {
-    drawBarrel(ctx, cls.barrels[i], scale, pose.angle, tank.autoTurretAngles[i]);
+  const hiddenGroups = cls.layerGroups
+    ? new Set(cls.layerGroups.filter((g) => g.visible === false).map((g) => g.id))
+    : null;
+  const sortedParts = !gfx.lowDetailMode && cls.decorativeParts && cls.decorativeParts.length > 0
+    ? [...cls.decorativeParts]
+        .filter((p) => p.visible !== false && (!p.groupId || !hiddenGroups?.has(p.groupId)))
+        .sort((a, b) => a.zIndex - b.zIndex)
+    : null;
+
+  if (sortedParts) {
+    for (const part of sortedParts) {
+      if (part.zIndex < 0) drawDecorativePart(ctx, part, scale, pose.angle);
+    }
   }
 
-  ctx.fillStyle = tank.hitFlash > 0 && gfx.damageEffects ? '#ffffff' : (cls.color || col.fill);
-  ctx.strokeStyle = col.stroke;
-  ctx.lineWidth = 3;
-  ctx.lineJoin = 'round';
-  drawTankBodyShape(ctx, cls.bodyShape, 0, 0, tank.radius, pose.angle);
-  ctx.fill();
-  ctx.stroke();
+  for (let i = 0; i < cls.barrels.length; i++) {
+    const b = cls.barrels[i];
+    if (b.visible === false || (b.groupId && hiddenGroups?.has(b.groupId))) continue;
+    drawBarrel(ctx, b, scale, pose.angle, tank.autoTurretAngles[i]);
+  }
+
+  if (cls.bodyVisible !== false) {
+    ctx.fillStyle = tank.hitFlash > 0 && gfx.damageEffects ? '#ffffff' : (cls.color || col.fill);
+    ctx.strokeStyle = col.stroke;
+    ctx.lineWidth = 3;
+    ctx.lineJoin = 'round';
+    drawTankBodyShape(ctx, cls.bodyShape, 0, 0, tank.radius, pose.angle);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  if (cls.bodyVisible !== false && cls.isHealer) {
+    drawMedicPlusIcon(ctx, tank.radius, col.fill, col.stroke);
+  }
+
+  if (sortedParts) {
+    for (const part of sortedParts) {
+      if (part.zIndex >= 0) drawDecorativePart(ctx, part, scale, pose.angle);
+    }
+  }
+
+  drawTankTextDecorations(ctx, cls.textDecorations, scale, pose.angle);
 
   if (colorblindPattern !== 'none') {
     drawColorblindMarker(ctx, colorblindPattern, 0, 0, tank.radius);
@@ -652,17 +1017,32 @@ function drawTankEntity(
   ctx.restore();
 
   if (tank.opacity > 0.25) {
+    const isTeammate =
+      Boolean(localTeamId) &&
+      tank.id !== localTankId &&
+      tank.teamId === localTeamId &&
+      !tank.teamId.startsWith('solo_') &&
+      !tank.teamId.startsWith('ffa_') &&
+      tank.teamId !== 'dummy_team';
+    const hasHpBar = tank.hp < tank.maxHp || tank.teamId === 'dummy_team';
+    if (hasHpBar) {
+      drawHealthBar(ctx, pose.x, pose.y + tank.radius + 12, tank.radius * 2.1, 6, tank.hp / Math.max(1, tank.maxHp), '#4ade80');
+    }
+
     ctx.font = '600 13px "Plus Jakarta Sans", sans-serif';
     ctx.textAlign = 'center';
     ctx.lineWidth = 3;
     ctx.strokeStyle = 'rgba(2, 6, 23, 0.85)';
-    ctx.fillStyle = '#f8fafc';
-    const labelY = pose.y - tank.radius - 14;
-    ctx.strokeText(tank.name, pose.x, labelY);
-    ctx.fillText(tank.name, pose.x, labelY);
+    ctx.fillStyle = isTeammate ? col.text : '#f8fafc';
 
-    if (tank.hp < tank.maxHp || tank.teamId === 'dummy_team') {
-      drawHealthBar(ctx, pose.x, pose.y + tank.radius + 12, tank.radius * 2.1, 6, tank.hp / Math.max(1, tank.maxHp), '#4ade80');
+    if (isTeammate && showTeammateNames) {
+      const belowY = pose.y + tank.radius + (hasHpBar ? 28 : 18);
+      ctx.strokeText(tank.name, pose.x, belowY);
+      ctx.fillText(tank.name, pose.x, belowY);
+    } else if (!isTeammate) {
+      const labelY = pose.y - tank.radius - 14;
+      ctx.strokeText(tank.name, pose.x, labelY);
+      ctx.fillText(tank.name, pose.x, labelY);
     }
   }
 
@@ -714,6 +1094,17 @@ function drawBoss(
   ctx.stroke();
 
   ctx.restore();
+
+  if (boss.poisonTimer && boss.poisonTimer > 0) {
+    ctx.save();
+    ctx.strokeStyle = '#84cc16';
+    ctx.lineWidth = 4;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.arc(pose.x, pose.y, boss.radius + 10, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
 
   ctx.font = '700 15px "Outfit", sans-serif';
   ctx.textAlign = 'center';
