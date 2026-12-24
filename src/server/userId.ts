@@ -172,7 +172,7 @@ export function readUserIdCookie(req: Request | IncomingMessage): string | null 
 export function buildUserIdSetCookieHeader(userId: string, secure: boolean): string {
   const parts = [
     `${USER_ID_COOKIE_NAME}=${encodeURIComponent(userId)}`,
-    'Path=/api',
+    'Path=/',
     `Max-Age=${USER_ID_MAX_AGE_SEC}`,
     'HttpOnly',
   ];

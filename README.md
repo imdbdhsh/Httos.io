@@ -23,9 +23,9 @@ Open `http://localhost:3000`. The dev command starts Express + WebSocket (`/ws`)
 ## Useful Commands
 - `npm run dev` — Run full-stack server + Vite dev client (`tsx server.ts`)
 - `npm run build` — Build production client bundle to `dist/`
-- `npm run start` — Start production server (`NODE_ENV=production node server.ts` or `npx tsx server.ts`)
+- `npm run start` — Start production server (`NODE_ENV=production npm start`, which runs `tsx server.ts`)
 - `npm run lint` — TypeScript type check (`tsc --noEmit`)
-- `npx --yes tsx --test src/game/core.test.ts src/game/engine.test.ts src/game/packs.test.ts` — Run automated gameplay & pack tests
+- `npm test` — Run all automated test suites (`tsx --test src/game/*.test.ts src/server/*.test.ts`)
 
 ## Documentation
 - [Local Hosting & Server Setup](./SERVER_SETUP.md)

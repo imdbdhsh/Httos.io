@@ -28,13 +28,13 @@ The server listens on `http://0.0.0.0:3000` by default (configurable via `PORT` 
 | `DISABLE_LOCAL_USER_ID_CHECK` | `false` | Explicitly disable User ID ownership checks when running locally |
 
 ## 3. LAN Play on Your Local Network
-1. Start the server on your host machine (`npm run dev` or production mode).
+1. Start the server on your host machine (`npm run dev` or `NODE_ENV=production npm start`).
 2. Check your LAN IP in the terminal or visit `http://localhost:3000/api/host-info`.
 3. Friends on the same Wi-Fi/LAN can open `http://<YOUR_LAN_IP>:3000` (or enter `<YOUR_LAN_IP>:3000` in the Server Browser custom server box).
 4. Allow TCP port `3000` (or your chosen `PORT`) in your OS firewall if connections time out.
 
 ## 4. User ID & Local Mode
-- In **Website Mode** (public/HTTPS deployments), the backend assigns a cryptographically random 40-character alphanumeric User ID inside an `HttpOnly` cookie (`SameSite=None; Secure; Partitioned` over HTTPS, `SameSite=Lax` over HTTP). The raw ID is never exposed to client JavaScript, `localStorage`, URLs, logs, or exported Game Packs.
+- In **Website Mode** (public/HTTPS deployments), the backend assigns a cryptographically random 40-character alphanumeric User ID inside an `HttpOnly` cookie with `Path=/` (`SameSite=None; Secure; Partitioned` over HTTPS, `SameSite=Lax` over HTTP) so the same identity is sent to both `/api/*` HTTP requests and `/ws` WebSocket connections. The raw ID is never exposed to client JavaScript, `localStorage`, URLs, logs, or exported Game Packs.
 - Ownership checks run server-side using HMAC-SHA256 digests (`USER_ID_SIGNING_SECRET`).
 - In **Local Mode** (plain HTTP `localhost` / loopback), User ID ownership checks are automatically disabled and standalone local identity storage uses `.httos_local/user_id` (gitignored). You can also force this explicitly with `DISABLE_LOCAL_USER_ID_CHECK=true`.
 

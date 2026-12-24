@@ -29,6 +29,10 @@ registerMod({
 });
 ```
 
+- Duplicate mod IDs, duplicate tank IDs (within a mod or across mods), collisions with built-in vanilla tank IDs, and invalid `modeOverrides` (`xpMultiplier` clamped to `0.25–10`, `shapeDensity` clamped to `0.25–3`) are rejected automatically.
+- Registered tanks and `modeOverrides` are synchronized into `GameEngine` via `syncRegisteredMods()` on construction, pack updates, and `initializeWorld()` without overwriting user Game Pack tanks or compounding across restarts.
+- **Multiplayer note**: Source-code mods load at build/startup time, so both client and server forks should import the same mod module for multiplayer parity. Stock-only (`noCheats`) lobbies still block custom/mod tanks unless custom tanks are enabled.
+
 ## 3. Common Extension Points
 - **New tanks / barrels / abilities**: `src/game/tanks.ts`, `src/types/game.ts`
 - **Custom stat definitions & caps**: `src/game/constants.ts` (`ALL_STAT_DEFINITIONS`, `getStatCapForTank`, `getActiveStatDefinitions`), `src/game/progression.ts`

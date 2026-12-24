@@ -11,9 +11,9 @@ npm run build
 ```
 
 ## 2. Run in Production
-With `tsx` installed (or Node.js with TypeScript support):
+Use the package start script (which runs `tsx server.ts`):
 ```bash
-NODE_ENV=production PORT=3000 HOST=0.0.0.0 npx tsx server.ts
+NODE_ENV=production PORT=3000 HOST=0.0.0.0 npm start
 ```
 Set `NODE_ENV=production` so `server.ts` serves the built `dist/` SPA instead of starting Vite dev middleware.
 
@@ -36,6 +36,8 @@ location /ws {
   proxy_set_header Upgrade $http_upgrade;
   proxy_set_header Connection "upgrade";
   proxy_set_header Host $host;
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 

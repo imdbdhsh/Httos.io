@@ -8,6 +8,7 @@ import {
   SHAPE_SPECS,
   TEAM_COLORS,
 } from './constants.ts';
+import { applyModModeOverrides, mergeWithRegisteredModTanks } from './modRegistry.ts';
 import { computeEffectiveLevelLimit, computePackServerMetadata } from './packs.ts';
 import {
   SpatialHash,
@@ -131,6 +132,7 @@ export class GameEngine {
   private projCursor = 0;
   private shapeRespawnTimer = 0;
   private botRespawnTimer = 0;
+  private packCustomTanks: TankClassConfig[] = [];
   private teamKills: Map<TeamColorId, number> = new Map();
 
   constructor(config: ArenaConfig, callbacks: EngineCallbacks = {}, isHeadless = false) {
@@ -141,6 +143,7 @@ export class GameEngine {
     );
     this.activePackId = config.activePackId ?? null;
     this.activePackName = config.activePackName ?? null;
+    this.syncRegisteredMods();
     this.recalculateLevelLimits();
     this.callbacks = callbacks;
     this.isHeadless = isHeadless;
@@ -222,15 +225,27 @@ export class GameEngine {
     };
   }
 
+  /**
+   * Synchronizes registered source-code mod tanks and modeOverrides into this engine
+   * instance while keeping user pack tanks intact and idempotent across restarts.
+   */
+  public syncRegisteredMods(): void {
+    this.customTanks = this.contentEnabled.tanks
+      ? mergeWithRegisteredModTanks(this.packCustomTanks, this.deletedTankIds)
+      : [];
+    applyModModeOverrides(this.config);
+  }
+
   public setActiveCustomTanks(
     tanks: TankClassConfig[],
     packId: string | null = null,
     packName: string | null = null,
     nextConfigured?: number,
   ): void {
-    this.customTanks = tanks.filter((t) => t && t.isCustom);
+    this.packCustomTanks = tanks.filter((t) => t && t.isCustom);
     this.activePackId = packId;
     this.activePackName = packName;
+    this.syncRegisteredMods();
     this.recalculateLevelLimits(nextConfigured);
   }
 
@@ -259,8 +274,9 @@ export class GameEngine {
       ? resolveActiveShapeTypes(options.types ?? [], options.deletedTypeIds ?? [])
       : resolveActiveShapeTypes();
     if (options.tanks !== undefined) {
-      this.customTanks = this.contentEnabled.tanks ? options.tanks.filter((t) => t && t.isCustom) : [];
+      this.packCustomTanks = this.contentEnabled.tanks ? options.tanks.filter((t) => t && t.isCustom) : [];
     }
+    this.syncRegisteredMods();
     if (options.packId !== undefined) this.activePackId = options.packId;
     if (options.packName !== undefined) this.activePackName = options.packName;
     this.config.activePackShapes = this.customShapes;
@@ -273,6 +289,8 @@ export class GameEngine {
   }
 
   public initializeWorld(spawnInitialEntities = true): void {
+    this.syncRegisteredMods();
+    this.recalculateLevelLimits();
     this.tanks = [];
     this.shapes = [];
     this.bosses = [];

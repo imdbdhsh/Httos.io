@@ -309,9 +309,12 @@ test('User ID helper generates 40-char CSPRNG alphanumeric IDs, sets HttpOnly co
   assert.ok(httpsCookie.includes('Secure'));
   assert.ok(httpsCookie.includes('SameSite=None'));
   assert.ok(httpsCookie.includes('Partitioned'));
-  assert.ok(httpsCookie.includes('Path=/api'));
+  assert.ok(httpsCookie.includes('Path=/'));
+  assert.ok(!httpsCookie.includes('Path=/api'));
 
   const httpCookie = buildUserIdSetCookieHeader(uid1, false);
+  assert.ok(httpCookie.includes('Path=/'));
+  assert.ok(!httpCookie.includes('Path=/api'));
   assert.ok(httpCookie.includes('HttpOnly'));
   assert.ok(httpCookie.includes('SameSite=Lax'));
   assert.ok(!httpCookie.includes('; Secure'));
