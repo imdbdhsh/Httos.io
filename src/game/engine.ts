@@ -76,6 +76,7 @@ import type {
 export interface EngineCallbacks {
   onKillFeed?: (item: KillFeedItem) => void;
   onPlayerDeath?: (summary: {
+    tankId?: string;
     killerName: string;
     killerType?: 'bot' | 'player' | 'boss' | 'shape' | 'hazard';
     score: number;
@@ -3108,7 +3109,7 @@ export class GameEngine {
         const kCls = getTankClass(killer.classId, this.customTanks, killer.customConfig);
         this.awardXp(killer, xpBounty, kCls);
         this.pushKillFeed(killer.name, dead.name, kCls.name);
-        if (killer.isPlayer) {
+        if (killer.isPlayer && !this.isHeadless) {
           this.hitstopTimer = 0.045;
           this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.35);
         }
@@ -3124,13 +3125,16 @@ export class GameEngine {
         this.pushKillFeed(dead.lastDamagedByName, dead.name, 'Collision');
       }
 
-      if (dead.isPlayer && !this.isHeadless) {
-        this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.7);
+      if (dead.isPlayer) {
+        if (!this.isHeadless) {
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.7);
+        }
         const killerType: 'bot' | 'player' | 'boss' | 'shape' | 'hazard' = killer
           ? (killer.isBot ? 'bot' : 'player')
           : (dead.lastDamagedByType ?? 'hazard');
         this.callbacks.onPlayerDeath?.({
-          killerName: dead.lastDamagedByName || 'Arena Hazard',
+          tankId: dead.id,
+          killerName: dead.lastDamagedByName || killer?.name || 'Arena Hazard',
           killerType,
           score: dead.score,
           level: dead.level,

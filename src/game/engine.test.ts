@@ -635,6 +635,60 @@ test('modRegistry validates and registers source-code mods cleanly', () => {
   assert.equal(registerMod({ id: 'bad id!', name: 'Bad', version: '1.0.0' }).ok, false);
 });
 
+test('headless server engine emits authoritative onPlayerDeath with tankId on same-tick kills', () => {
+  const deaths: Array<{ tankId?: string; killerName: string; killerType?: string }> = [];
+  const engine = new GameEngine(
+    { ...TEST_CONFIG, mode: 'ffa', botCount: 0, shapeDensity: 0 },
+    {
+      onPlayerDeath: (summary) => {
+        deaths.push({
+          tankId: summary.tankId,
+          killerName: summary.killerName,
+          killerType: summary.killerType,
+        });
+      },
+    },
+    true, // headless server mode
+  );
+  engine.initializeWorld(false);
 
+  const victim = engine.spawnPlayer('VictimMP', 'tank', 'blue');
+  victim.x = 1200;
+  victim.y = 1200;
+  victim.invincibleTimer = 0;
+  victim.hp = 1;
+  // Simulate brand-new victim with NO prior lastDamagedBy* info (previously fell back to 'hazard')
+  victim.lastDamagedById = undefined;
+  victim.lastDamagedByName = undefined;
+  victim.lastDamagedByType = undefined;
 
+  const killerPlayer = engine.spawnPlayer('RealKiller', 'tank', 'red');
+  killerPlayer.x = 900;
+  killerPlayer.y = 1200;
 
+  const p = engine.projectiles.find((pr) => !pr.active)!;
+  p.hitTargets?.clear();
+  p.active = true;
+  p.ownerId = killerPlayer.id;
+  p.teamId = killerPlayer.teamId;
+  p.teamColor = killerPlayer.teamColor;
+  p.type = 'bullet';
+  p.x = victim.x;
+  p.y = victim.y;
+  p.vx = 0;
+  p.vy = 0;
+  p.radius = 12;
+  p.hp = 50;
+  p.damage = 50;
+  p.age = 0;
+  p.lifespan = 2;
+
+  // Step 1/30s (matches server tick rate)
+  engine.update(1 / 30);
+
+  assert.equal(deaths.length, 1, 'Expected exactly one authoritative death event in headless mode');
+  assert.equal(deaths[0].tankId, victim.id);
+  assert.equal(deaths[0].killerName, 'RealKiller');
+  assert.equal(deaths[0].killerType, 'player');
+  assert.equal(engine.shakeTrauma, 0, 'Headless server should not accumulate screen shake trauma');
+});

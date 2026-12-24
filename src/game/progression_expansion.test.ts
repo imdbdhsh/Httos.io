@@ -335,3 +335,123 @@ test('Save migration cleanly defaults and preserves sandboxInfiniteLevels', () =
   const updated = mergeSaveWithDefaults({ playerName: 'NewPlayer', sandboxInfiniteLevels: true });
   assert.equal(updated.sandboxInfiniteLevels, true);
 });
+
+test('End-to-end: destroying a progressed shape gives accumulated rewards to a human player, NOT a bot', () => {
+  // Helper: spawn a pentagon and let it earn real player-kill progression through engine.update
+  const createProgressedShape = (engine: GameEngine, x: number, y: number) => {
+    const shape = engine.spawnRandomShape('pentagon', x, y);
+    assert.ok(shape);
+    ensureShapeBaseStats(shape);
+
+    // Feed it a real player kill via simulation tick
+    const victim = engine.spawnPlayer('RichVictim', 'tank', 'blue');
+    victim.invincibleTimer = 0;
+    victim.x = x + 300;
+    victim.y = y;
+    victim.xp = 40000;
+    victim.score = 60000;
+    victim.hp = 0;
+    victim.lastDamagedByType = 'shape';
+    victim.lastDamagedById = shape.id;
+    victim.lastDamagedByName = 'Pentagon';
+    engine.update(1 / 60);
+
+    assert.ok((shape.internalXp ?? 0) > 0, 'Progressed shape must accumulate internalXp');
+    assert.ok((shape.internalScore ?? 0) > 0, 'Progressed shape must accumulate internalScore');
+    assert.ok((shape.level ?? 1) > 1, 'Progressed shape must level up');
+    return shape;
+  };
+
+  // --- Case 1: Human player destroys the progressed shape via projectile ---
+  const humanEngine = new GameEngine(createTestConfig({ xpMultiplier: 1, botCount: 0, shapeDensity: 0 }));
+  const humanShape = createProgressedShape(humanEngine, 1000, 1000);
+  const expectedAccumXp = humanShape.internalXp ?? 0;
+  const expectedAccumScore = humanShape.internalScore ?? 0;
+  const baseXp = humanShape.xpValue;
+  const baseScore = Math.round(humanShape.scoreValue);
+
+  const human = humanEngine.spawnPlayer('ShapeHunter', 'tank', 'green');
+  human.invincibleTimer = 0;
+  human.x = 700;
+  human.y = 1000;
+  const humanStartXp = human.xp;
+  const humanStartScore = human.score;
+  humanShape.hp = 10;
+
+  const hp = humanEngine.projectiles.find((pr) => !pr.active)!;
+  hp.hitTargets?.clear();
+  hp.active = true;
+  hp.ownerId = human.id;
+  hp.teamId = human.teamId;
+  hp.teamColor = human.teamColor;
+  hp.type = 'bullet';
+  hp.x = humanShape.x;
+  hp.y = humanShape.y;
+  hp.vx = 0;
+  hp.vy = 0;
+  hp.radius = 16;
+  hp.damage = 500;
+  hp.hp = 500;
+  hp.maxHp = 500;
+  hp.age = 0;
+  hp.lifespan = 2;
+
+  humanEngine.update(1 / 60);
+  assert.equal(humanShape.rewardClaimed, true, 'Human kill must mark shape rewardClaimed');
+  assert.equal(
+    human.score - humanStartScore,
+    baseScore + Math.round(expectedAccumScore),
+    'Human must receive base score plus 100% of accumulated shape score',
+  );
+  assert.equal(
+    human.xp - humanStartXp,
+    baseXp + expectedAccumXp,
+    'Human must receive base XP plus 100% of accumulated shape XP',
+  );
+
+  // --- Case 2: Bot destroys an identically progressed shape via projectile ---
+  const botEngine = new GameEngine(createTestConfig({ xpMultiplier: 1, botCount: 0, shapeDensity: 0 }));
+  const botShape = createProgressedShape(botEngine, 1000, 1000);
+  assert.equal(botShape.internalXp, expectedAccumXp);
+  assert.equal(botShape.internalScore, expectedAccumScore);
+
+  const bot = botEngine.spawnBot('aggressive', 'normal');
+  bot.invincibleTimer = 0;
+  bot.x = 700;
+  bot.y = 1000;
+  const botStartXp = bot.xp;
+  const botStartScore = bot.score;
+  botShape.hp = 10;
+
+  const bp = botEngine.projectiles.find((pr) => !pr.active)!;
+  bp.hitTargets?.clear();
+  bp.active = true;
+  bp.ownerId = bot.id;
+  bp.teamId = bot.teamId;
+  bp.teamColor = bot.teamColor;
+  bp.type = 'bullet';
+  bp.x = botShape.x;
+  bp.y = botShape.y;
+  bp.vx = 0;
+  bp.vy = 0;
+  bp.radius = 16;
+  bp.damage = 500;
+  bp.hp = 500;
+  bp.maxHp = 500;
+  bp.age = 0;
+  bp.lifespan = 2;
+
+  botEngine.update(1 / 60);
+  assert.equal(botShape.rewardClaimed, true, 'Bot kill must still clear shape rewardClaimed to prevent double claims');
+  assert.equal(
+    bot.score - botStartScore,
+    baseScore,
+    'Bot must receive ONLY base shape score (zero accumulated score)',
+  );
+  const expectedBotBaseXp = baseXp / 1.4;
+  assert.ok(
+    Math.abs((bot.xp - botStartXp) - expectedBotBaseXp) < 1e-6,
+    'Bot must receive ONLY base shape XP with bot penalty (zero accumulated XP)',
+  );
+});
+

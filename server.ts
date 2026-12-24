@@ -21,6 +21,13 @@ import { setTankLevelDirectly, upgradeTankStat } from './src/game/progression.ts
 import { validateAndSanitizeCustomShape, validateAndSanitizeShapeType } from './src/game/shapes.ts';
 import { getTankClass, validateAndSanitizeTankConfig } from './src/game/tanks.ts';
 import {
+  CONTROL_MESSAGE_TYPES,
+  consumeControlMessageToken,
+  consumeGeneralMessageToken,
+  createRateLimiterState,
+  type MessageRateLimiterState,
+} from './src/server/rateLimiter.ts';
+import {
   generateSecureUserId,
   getOrCreateLocalStandaloneUserId,
   getUserIdStatus,
@@ -93,6 +100,7 @@ interface ConnectedClient {
   ready: boolean;
   lastMsgTime: number;
   lastChatTime: number;
+  rateLimiter: MessageRateLimiterState;
   lastMatchXp?: number;
   lastMatchLevel?: number;
 }
@@ -282,7 +290,17 @@ function createRoom(
 ): GameRoom {
   const id = isOfficial ? `official_${nextRoomSeq++}` : `lobby_${nextRoomSeq++}`;
   const arenaConfig = createArenaConfigFromLobby(settings);
-  const engine = new GameEngine(arenaConfig, {}, true);
+  let roomRef: GameRoom | null = null;
+  const engine = new GameEngine(
+    arenaConfig,
+    {
+      onPlayerDeath: (summary) => {
+        if (!roomRef) return;
+        handleRoomPlayerDeath(roomRef, summary);
+      },
+    },
+    true,
+  );
   engine.setActiveGamePackContent({
     tanks: arenaConfig.allowCustomTanks ? (settings.activePackTanks ?? []) : [],
     shapes: arenaConfig.activePackShapes ?? [],
@@ -313,6 +331,7 @@ function createRoom(
     chat: [],
     lastEmptyAt: Date.now(),
   };
+  roomRef = room;
   rooms.set(id, room);
   return room;
 }
@@ -436,6 +455,41 @@ function broadcastRoom(room: GameRoom, payload: unknown): void {
     if (c.ws.readyState === WebSocket.OPEN) {
       c.ws.send(encoded);
     }
+  }
+}
+
+function handleRoomPlayerDeath(
+  room: GameRoom,
+  summary: {
+    tankId?: string;
+    killerName: string;
+    killerType?: 'bot' | 'player' | 'boss' | 'shape' | 'hazard';
+    score: number;
+    level: number;
+    xp: number;
+    kills: number;
+    survivalSec: number;
+  },
+): void {
+  if (!summary.tankId) return;
+  for (const client of room.clients.values()) {
+    if (client.tankId !== summary.tankId) continue;
+    client.lastMatchXp = summary.xp;
+    client.lastMatchLevel = summary.level;
+    client.tankId = null;
+    sendJson(client.ws, {
+      type: 'player_died',
+      summary: {
+        killerName: summary.killerName || 'Arena Hazard',
+        killerType: summary.killerType ?? 'hazard',
+        score: summary.score,
+        level: summary.level,
+        xp: summary.xp,
+        kills: summary.kills,
+        survivalSec: summary.survivalSec,
+      },
+    });
+    break;
   }
 }
 
@@ -791,6 +845,7 @@ async function startServer(): Promise<void> {
   wss.on('connection', (ws, req) => {
     const clientId = `c_${nextClientSeq++}`;
     const rawAddr = req.socket.remoteAddress || clientId;
+    const connectedAt = Date.now();
     const client: ConnectedClient = {
       id: clientId,
       ws,
@@ -801,13 +856,24 @@ async function startServer(): Promise<void> {
       teamColor: 'blue',
       desiredTankId: 'tank',
       ready: true,
-      lastMsgTime: Date.now(),
+      lastMsgTime: connectedAt,
       lastChatTime: 0,
+      rateLimiter: createRateLimiterState(connectedAt),
     };
     clients.set(clientId, client);
     sendJson(ws, { type: 'welcome', clientId });
 
     ws.on('message', (data) => {
+      const now = Date.now();
+      const generalDecision = consumeGeneralMessageToken(client.rateLimiter, now);
+      client.lastMsgTime = client.rateLimiter.lastMsgTime;
+      if (!generalDecision.allowed) {
+        if (generalDecision.disconnect) {
+          ws.close(1008, 'Rate limit exceeded');
+        }
+        return;
+      }
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(data.toString()) as Record<string, unknown>;
@@ -817,6 +883,15 @@ async function startServer(): Promise<void> {
       if (!msg || typeof msg.type !== 'string') return;
 
       const msgType = msg.type;
+      if (CONTROL_MESSAGE_TYPES.has(msgType)) {
+        const controlDecision = consumeControlMessageToken(client.rateLimiter, now);
+        if (!controlDecision.allowed) {
+          if (controlDecision.disconnect) {
+            ws.close(1008, 'Rate limit exceeded');
+          }
+          return;
+        }
+      }
 
       if (msgType === 'ping') {
         sendJson(ws, { type: 'pong', ts: msg.ts });
@@ -1389,46 +1464,8 @@ async function startServer(): Promise<void> {
       // Only tick official rooms when at least 1 player is inside (saves CPU)
       if (room.clients.size === 0) continue;
 
-      const beforeTanks = new Map(
-        room.engine.tanks.map((t) => [
-          t.id,
-          {
-            killerName: t.lastDamagedByName || 'Arena Rival',
-            killerType: t.lastDamagedByType ?? 'hazard',
-            score: t.score,
-            level: t.level,
-            xp: t.xp,
-            kills: t.kills,
-            survivalSec: Math.round(room.engine.simTime - t.spawnTime),
-          },
-        ]),
-      );
+      // Engine emits authoritative player_died events via onPlayerDeath at exact moment of death
       room.engine.update(1 / 30);
-
-      // Notify players whose tank died during this tick
-      for (const client of room.clients.values()) {
-        if (client.tankId && beforeTanks.has(client.tankId)) {
-          const alive = room.engine.tanks.find((t) => t.id === client.tankId);
-          if (!alive) {
-            const last = beforeTanks.get(client.tankId)!;
-            client.lastMatchXp = last.xp;
-            client.lastMatchLevel = last.level;
-            client.tankId = null;
-            sendJson(client.ws, {
-              type: 'player_died',
-              summary: {
-                killerName: last.killerName,
-                killerType: last.killerType,
-                score: last.score,
-                level: last.level,
-                xp: last.xp,
-                kills: last.kills,
-                survivalSec: last.survivalSec,
-              },
-            });
-          }
-        }
-      }
     }
   }, 33);
 
