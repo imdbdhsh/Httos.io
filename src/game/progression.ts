@@ -18,9 +18,71 @@ export function createDefaultStats(): TankStats {
 }
 
 export function xpRequiredForLevel(level: number): number {
-  if (level <= 1) return 0;
-  // Smooth Diep-style curve reaching ~23,500 XP at Level 45
-  return Math.round(12 * Math.pow(level - 1, 2.02) + 25 * (level - 1));
+  if (!Number.isFinite(level) || level <= 1) return 0;
+  // Smooth Diep-style curve reaching ~23,500 XP at Level 45; clamped safely to prevent overflow
+  const lv = Math.max(1, Math.min(1_000_000, Math.floor(level)));
+  const raw = 12 * Math.pow(lv - 1, 2.02) + 25 * (lv - 1);
+  return Number.isFinite(raw) ? Math.min(Number.MAX_SAFE_INTEGER, Math.round(raw)) : Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Shared level-based size scaling used by both Infinite-Level tanks and progressed shapes.
+ * Matches existing 1 + (lv - 1) * 0.0055 curve up to Lv 120, then grows smoothly without
+ * covering the entire arena at extreme levels.
+ */
+export function computeEntityScaleForLevel(level: number, allowInfinite = false): number {
+  const safeLv = Math.max(1, Number.isFinite(level) ? level : 1);
+  const base = 1 + (safeLv - 1) * 0.0055;
+  if (!allowInfinite || base <= 1.65) {
+    return Math.min(1.65, base);
+  }
+  return 1.65 + Math.log1p((safeLv - 120) * 0.08) * 0.35;
+}
+
+/**
+ * Shared level-based damage scaling used automatically by Infinite-Level tanks and progressed shapes.
+ * Returns 1 when infinite scaling is disabled so normal progression stays unchanged.
+ */
+export function computeLevelDamageScale(level: number, allowInfinite = false): number {
+  if (!allowInfinite) return 1;
+  const safeLv = Math.max(1, Number.isFinite(level) ? level : 1);
+  const scale = 1 + (safeLv - 1) * 0.01;
+  return Number.isFinite(scale) ? Math.min(1_000_000, scale) : 1_000_000;
+}
+
+/**
+ * Resolves the highest level achievable for the given total XP without hanging on huge jumps.
+ */
+export function resolveLevelFromXp(currentLevel: number, totalXp: number, maxLevel?: number): number {
+  const cap = maxLevel !== undefined && Number.isFinite(maxLevel) ? Math.max(1, Math.floor(maxLevel)) : 1_000_000;
+  let lv = Math.max(1, Math.floor(Number.isFinite(currentLevel) ? currentLevel : 1));
+  if (!Number.isFinite(totalXp) || lv >= cap) return lv;
+  if (totalXp < xpRequiredForLevel(lv + 1)) return lv;
+
+  // Exponential upper bound search
+  let low = lv;
+  let step = 1;
+  let high = Math.min(cap, lv + step);
+  while (high < cap && totalXp >= xpRequiredForLevel(high + 1)) {
+    low = high;
+    step *= 2;
+    high = Math.min(cap, lv + step);
+  }
+
+  // Binary search inside [low, high]
+  let ans = low;
+  let lo = low;
+  let hi = high;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (totalXp >= xpRequiredForLevel(mid)) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return Math.min(cap, Math.max(lv, ans));
 }
 
 export function upgradePointsEarnedForLevel(level: number): number {
@@ -28,7 +90,8 @@ export function upgradePointsEarnedForLevel(level: number): number {
   // beyond 45 continues every 3 levels so extended tiers keep rewarding progression smoothly.
   if (level <= 1) return 0;
   let pts = 0;
-  for (let lv = 2; lv <= level; lv++) {
+  const clamped = Math.min(HARD_MAX_PLAYER_LEVEL, Math.floor(level));
+  for (let lv = 2; lv <= clamped; lv++) {
     if (lv <= 28 || (lv <= 45 && (lv % 2 === 0 || lv === 45)) || (lv > 45 && lv % 3 === 0)) {
       pts++;
     }
@@ -51,8 +114,10 @@ export function totalPointsSpent(stats: TankStats): number {
 }
 
 export function computeMaxHp(level: number, stats: TankStats, tankClass: TankClassConfig): number {
-  const base = 50 + (level - 1) * 10 + stats.maxHealth * 22;
-  return Math.round(base * tankClass.healthMultiplier);
+  const safeLv = Math.max(1, Number.isFinite(level) ? level : 1);
+  const base = 50 + (safeLv - 1) * 10 + stats.maxHealth * 22;
+  const raw = Math.round(base * tankClass.healthMultiplier);
+  return Number.isFinite(raw) ? Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, raw)) : Number.MAX_SAFE_INTEGER;
 }
 
 export function computeRegenPerSec(maxHp: number, stats: TankStats, tankClass: TankClassConfig): number {
@@ -60,8 +125,13 @@ export function computeRegenPerSec(maxHp: number, stats: TankStats, tankClass: T
   return maxHp * baseRate * tankClass.regenMultiplier;
 }
 
-export function computeBodyDamage(stats: TankStats, tankClass: TankClassConfig): number {
-  return (22 + stats.bodyDamage * 9.5) * tankClass.bodyDamageMultiplier;
+export function computeBodyDamage(
+  stats: TankStats,
+  tankClass: TankClassConfig,
+  level = 1,
+  infiniteLevels = false,
+): number {
+  return (22 + stats.bodyDamage * 9.5) * tankClass.bodyDamageMultiplier * computeLevelDamageScale(level, infiniteLevels);
 }
 
 export function computeMoveSpeed(level: number, stats: TankStats, tankClass: TankClassConfig): number {
@@ -84,6 +154,8 @@ export function computeBulletStats(
   barrel: BarrelConfig,
   stats: TankStats,
   tankClass?: TankClassConfig,
+  level = 1,
+  infiniteLevels = false,
 ): {
   speed: number;
   damage: number;
@@ -96,7 +168,7 @@ export function computeBulletStats(
     barrel.projectileType === 'swarm';
   const speedMult =
     (tankClass?.bulletSpeedMultiplier ?? 1) * (isDroneLike ? (tankClass?.droneSpeedMultiplier ?? 1) : 1);
-  const dmgMult = tankClass?.bulletDamageMultiplier ?? 1;
+  const dmgMult = (tankClass?.bulletDamageMultiplier ?? 1) * computeLevelDamageScale(level, infiniteLevels);
   const penMult = tankClass?.bulletPenetrationMultiplier ?? 1;
   const sizeMult = tankClass?.bulletSizeMultiplier ?? 1;
 
@@ -104,7 +176,11 @@ export function computeBulletStats(
     barrel.bulletSpeed * PHYSICS_CONFIG.projectileSpeedScale * (1 + stats.bulletSpeed * 0.11) * speedMult;
   const damage = (11 + stats.bulletDamage * 4.2) * barrel.damageMultiplier * dmgMult;
   const penetration = barrel.penetration * (1 + stats.bulletPenetration * 0.24) * penMult;
-  const size = Math.max(3, barrel.bulletSize * sizeMult);
+  // Barrel width directly controls bullet radius unless explicitly overridden by the Bullet Size slider
+  const baseBulletRadius = barrel.bulletSizeOverride
+    ? barrel.bulletSize
+    : Math.max(3, barrel.width * 0.5);
+  const size = Math.max(3, baseBulletRadius * sizeMult);
   return { speed, damage, penetration, size };
 }
 
@@ -150,18 +226,22 @@ export function applyXpAndLevelUp(
   xpGain: number,
   tankClass: TankClassConfig,
   levelCap = MAX_PLAYER_LEVEL,
+  infiniteLevels = false,
 ): { leveledUp: boolean; newLevel: number } {
   const prevLevel = tank.level;
-  const cap = Math.max(1, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(levelCap)));
-  tank.xp += Math.max(0, xpGain);
+  const upgradeCap = Math.max(1, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(levelCap)));
+  const gain = Number.isFinite(xpGain) ? Math.max(0, xpGain) : 0;
+  tank.xp = Math.min(Number.MAX_SAFE_INTEGER, tank.xp + gain);
 
   // Never lower an existing player's level if a dynamic cap shrinks
-  while (tank.level < cap && tank.xp >= xpRequiredForLevel(tank.level + 1)) {
-    tank.level++;
+  const nextLevel = resolveLevelFromXp(tank.level, tank.xp, infiniteLevels ? 1_000_000 : upgradeCap);
+  if (nextLevel > tank.level) {
+    tank.level = nextLevel;
   }
 
   if (tank.level !== prevLevel) {
-    const earned = upgradePointsEarnedForLevel(tank.level);
+    // IMPORTANT: Infinite Levels never grant extra manual upgrade points beyond upgradeCap
+    const earned = upgradePointsEarnedForLevel(Math.min(tank.level, upgradeCap));
     const spent = totalPointsSpent(tank.stats);
     tank.upgradePoints = Math.max(0, earned - spent);
 
@@ -171,7 +251,7 @@ export function applyXpAndLevelUp(
     if (nextMax > prevMax) {
       tank.hp = Math.min(nextMax, tank.hp + (nextMax - prevMax));
     }
-    tank.radius = tankClass.bodySize * Math.min(1.65, 1 + (tank.level - 1) * 0.0055);
+    tank.radius = tankClass.bodySize * computeEntityScaleForLevel(tank.level, infiniteLevels);
   }
 
   return { leveledUp: tank.level > prevLevel, newLevel: tank.level };
@@ -182,18 +262,21 @@ export function setTankLevelDirectly(
   targetLevel: number,
   tankClass: TankClassConfig,
   levelCap = MAX_PLAYER_LEVEL,
+  infiniteLevels = false,
 ): void {
-  const cap = Math.max(1, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(levelCap)));
-  const lv = Math.max(1, Math.min(cap, Math.round(targetLevel)));
+  const upgradeCap = Math.max(1, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(levelCap)));
+  const maxAllowed = infiniteLevels ? 1_000_000 : upgradeCap;
+  const lv = Math.max(1, Math.min(maxAllowed, Math.round(Number.isFinite(targetLevel) ? targetLevel : 1)));
   tank.level = lv;
   tank.xp = xpRequiredForLevel(lv);
-  tank.score = Math.max(tank.score, tank.xp);
-  const earned = upgradePointsEarnedForLevel(lv);
+  tank.score = Math.min(Number.MAX_SAFE_INTEGER, Math.max(tank.score, tank.xp));
+  // Cap manual upgrade points strictly at upgradeCap even when infiniteLevels is enabled
+  const earned = upgradePointsEarnedForLevel(Math.min(lv, upgradeCap));
   const spent = totalPointsSpent(tank.stats);
   tank.upgradePoints = Math.max(0, earned - spent);
   tank.maxHp = computeMaxHp(lv, tank.stats, tankClass);
   tank.hp = tank.maxHp;
-  tank.radius = tankClass.bodySize * Math.min(1.65, 1 + (lv - 1) * 0.0055);
+  tank.radius = tankClass.bodySize * computeEntityScaleForLevel(lv, infiniteLevels);
 }
 
 export function upgradeTankStat(
@@ -281,7 +364,7 @@ export function evolveTankClass(
   tank.barrelBurstLeft = target.barrels.map(() => 0);
   tank.barrelBurstTimer = target.barrels.map(() => 0);
   tank.autoTurretAngles = target.barrels.map((b) => tank.angle + b.angleOffset);
-  tank.radius = target.bodySize * Math.min(1.65, 1 + (tank.level - 1) * 0.0055);
+  tank.radius = target.bodySize * computeEntityScaleForLevel(tank.level, tank.level > MAX_PLAYER_LEVEL);
 
   const prevMax = tank.maxHp;
   const nextMax = computeMaxHp(tank.level, tank.stats, target);

@@ -3,10 +3,15 @@ import type {
   AreaEffect,
   ArenaConfig,
   ChatMessage,
+  CustomShapeConfig,
+  GamePackContentToggles,
   LobbyPlayerInfo,
   LobbySettings,
   ServerListing,
   ShapeKind,
+  ShapeTypeConfig,
+  ShapeTypeId,
+  ShapeTypeVisualEffect,
   StatKey,
   TankClassConfig,
   TeamColorId,
@@ -47,6 +52,7 @@ export interface NetworkSnapshot {
   shapes: Array<{
     id: string;
     kind: ShapeKind;
+    customShapeId?: string;
     x: number;
     y: number;
     angle: number;
@@ -54,9 +60,18 @@ export interface NetworkSnapshot {
     hp: number;
     maxHp: number;
     color: string;
+    outlineColor?: string;
+    outlineWidth?: number;
+    opacity?: number;
     sides: number;
+    isSuperRare?: boolean;
+    rarityOneIn?: number;
+    shapeTypeId?: ShapeTypeId;
+    shapeTypeName?: string;
+    shapeTypeEffect?: ShapeTypeVisualEffect;
     hitFlash: number;
     poisonTimer?: number;
+    level?: number;
   }>;
   bosses: Array<{
     id: string;
@@ -81,6 +96,7 @@ export interface NetworkSnapshot {
     type: 'bullet' | 'rocket' | 'drone' | 'trap' | 'minion' | 'swarm' | 'missile';
     shape?: 'circle' | 'square' | 'triangle' | 'pentagon' | 'star' | 'diamond';
     color?: string;
+    outlineColor?: string;
     isHealing?: boolean;
     x: number;
     y: number;
@@ -89,6 +105,7 @@ export interface NetworkSnapshot {
   }>;
   areaEffects?: AreaEffect[];
   teamZones?: TeamZone[];
+  teamKills?: Record<string, number>;
   killFeed: Array<{
     id: string;
     killerName: string;
@@ -101,15 +118,24 @@ export interface NetworkSnapshot {
     effectiveLevelLimit: number;
     autoExpanded: boolean;
     highestRequiredCustomLevel: number;
+    infiniteLevels?: boolean;
   };
 }
 
 export interface HostInfo {
   port: number;
+  host?: string;
+  publicUrl?: string | null;
+  wsUrl?: string | null;
   lanAddresses: string[];
   wsPath: string;
   mode: string;
   noCheatsDefault?: boolean;
+  defaultGameMode?: string;
+  defaultLevelLimit?: number;
+  maxPlayersDefault?: number;
+  enableCustomTanksDefault?: boolean;
+  enableBotsDefault?: boolean;
 }
 
 export interface LobbyStatePayload {
@@ -134,11 +160,17 @@ export interface MultiplayerEvents {
     myTankId: string;
     isAdmin?: boolean;
     isOwner?: boolean;
+    activePackTanks?: TankClassConfig[];
+    activePackShapes?: CustomShapeConfig[];
+    activePackTypes?: ShapeTypeConfig[];
+    activeDeletedShapeIds?: string[];
+    activeContentEnabled?: GamePackContentToggles;
   }) => void;
   onGameEnded?: () => void;
   onSnapshot?: (snapshot: NetworkSnapshot) => void;
-  onPlayerDied?: (summary: { killerName: string; killerType?: 'bot' | 'player' | 'boss' | 'hazard'; score: number; level: number; xp?: number; kills: number; survivalSec: number }) => void;
+  onPlayerDied?: (summary: { killerName: string; killerType?: 'bot' | 'player' | 'boss' | 'hazard' | 'shape'; score: number; level: number; xp?: number; kills: number; survivalSec: number }) => void;
   onChat?: (msg: ChatMessage) => void;
+  onMissingPack?: (packs: Array<{ id: string; name: string; version: number; reason: string }>) => void;
   onError?: (message: string) => void;
   onKicked?: (message: string) => void;
 }
@@ -240,13 +272,30 @@ export class MultiplayerClient {
             } else if (t === 'lobby_state') {
               this.events.onLobbyState?.(msg as unknown as LobbyStatePayload);
             } else if (t === 'game_started') {
-              this.events.onGameStarted?.(msg as unknown as { roomId: string; arenaConfig: ArenaConfig; myTankId: string });
+              this.events.onGameStarted?.(msg as unknown as {
+                roomId: string;
+                arenaConfig: ArenaConfig;
+                myTankId: string;
+                isAdmin?: boolean;
+                isOwner?: boolean;
+                activePackTanks?: TankClassConfig[];
+                activePackShapes?: CustomShapeConfig[];
+                activePackTypes?: ShapeTypeConfig[];
+                activeDeletedShapeIds?: string[];
+                activeContentEnabled?: GamePackContentToggles;
+              });
+            } else if (t === 'missing_pack') {
+              this.events.onMissingPack?.(
+                Array.isArray(msg.packs)
+                  ? (msg.packs as Array<{ id: string; name: string; version: number; reason: string }>)
+                  : [],
+              );
             } else if (t === 'game_ended') {
               this.events.onGameEnded?.();
             } else if (t === 'snapshot') {
               this.events.onSnapshot?.(msg.snapshot as NetworkSnapshot);
             } else if (t === 'player_died') {
-              this.events.onPlayerDied?.(msg.summary as { killerName: string; killerType?: 'bot' | 'player' | 'boss' | 'hazard'; score: number; level: number; xp?: number; kills: number; survivalSec: number });
+              this.events.onPlayerDied?.(msg.summary as { killerName: string; killerType?: 'bot' | 'player' | 'boss' | 'hazard' | 'shape'; score: number; level: number; xp?: number; kills: number; survivalSec: number });
             } else if (t === 'chat_message') {
               this.events.onChat?.(msg.message as ChatMessage);
             } else if (t === 'kicked') {
@@ -335,8 +384,9 @@ export class MultiplayerClient {
     tankId: string,
     password?: string,
     customConfig?: TankClassConfig,
+    clientPackVersions?: Record<string, number>,
   ): void {
-    this.send({ type: 'join_lobby', roomId, playerName, teamColor, tankId, password, customConfig });
+    this.send({ type: 'join_lobby', roomId, playerName, teamColor, tankId, password, customConfig, clientPackVersions });
   }
 
   public leaveLobby(): void {
@@ -387,8 +437,8 @@ export class MultiplayerClient {
     this.send({ type: 'update_settings', settings });
   }
 
-  public sendChat(text: string): void {
-    this.send({ type: 'chat', text });
+  public sendChat(text: string, channel: 'all' | 'team' = 'all'): void {
+    this.send({ type: 'chat', text, channel });
   }
 
   public sendInput(input: {
@@ -422,7 +472,7 @@ export class MultiplayerClient {
 
   public setLevelLimit(
     configuredLevelLimit: number,
-    options?: { levelCapEnabled?: boolean; instantMaxLevel?: boolean },
+    options?: { levelCapEnabled?: boolean; instantMaxLevel?: boolean; infiniteLevels?: boolean },
   ): void {
     this.send({
       type: 'set_level_limit',
@@ -435,12 +485,24 @@ export class MultiplayerClient {
     tanks: TankClassConfig[],
     packId: string | null,
     packName: string | null,
+    options?: {
+      shapes?: CustomShapeConfig[];
+      types?: ShapeTypeConfig[];
+      deletedStockShapeIds?: string[];
+      deletedStockTankIds?: string[];
+      contentEnabled?: GamePackContentToggles;
+    },
   ): void {
     this.send({
       type: 'update_lobby_pack',
       tanks,
       packId,
       packName,
+      shapes: options?.shapes,
+      types: options?.types,
+      deletedStockShapeIds: options?.deletedStockShapeIds,
+      deletedStockTankIds: options?.deletedStockTankIds,
+      contentEnabled: options?.contentEnabled,
     });
   }
 

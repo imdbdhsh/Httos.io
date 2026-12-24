@@ -6,22 +6,26 @@ import { GarageView } from './components/GarageView.tsx';
 import { MainMenu } from './components/MainMenu.tsx';
 import { ServerBrowser } from './components/ServerBrowser.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
+import { ShapeEditor } from './components/ShapeEditor.tsx';
 import { StartingTankModal } from './components/StartingTankModal.tsx';
 import { TankEditor } from './components/TankEditor.tsx';
 import { DEFAULT_SAVE_DATA } from './game/constants.ts';
+import { addOrUpdateShapeInPack, createGamePack, restoreVanillaShapeInPack } from './game/packs.ts';
+import { resolveActiveShapeTypes } from './game/shapes.ts';
 import { validateAndSanitizeTankConfig } from './game/tanks.ts';
 import { MultiplayerClient } from './network/multiplayerClient.ts';
 import { loadSaveData, persistSaveData } from './storage/saveSystem.ts';
 import type {
   ArenaConfig,
   ChatMessage,
+  CustomShapeConfig,
   GameMode,
   LobbyPlayerInfo,
   PlayerSaveData,
   TankClassConfig,
 } from './types/game.ts';
 
-type AppScreen = 'menu' | 'playing' | 'editor' | 'garage' | 'servers' | 'settings' | 'about';
+type AppScreen = 'menu' | 'playing' | 'editor' | 'shape_editor' | 'garage' | 'servers' | 'settings' | 'about';
 
 const EDITOR_DRAFT_KEY = 'httos_io_editor_draft_v1';
 
@@ -63,6 +67,7 @@ export default function App() {
   const [onlineChat, setOnlineChat] = useState<ChatMessage[]>([]);
   const [testTankConfig, setTestTankConfig] = useState<TankClassConfig | undefined>(undefined);
   const [editorDraft, setEditorDraft] = useState<TankClassConfig | null>(() => loadPersistedEditorDraft());
+  const [shapeEditorDraft, setShapeEditorDraft] = useState<CustomShapeConfig | null>(null);
 
   const updateEditorDraft = useCallback((next: TankClassConfig | null) => {
     setEditorDraft(next);
@@ -284,6 +289,52 @@ export default function App() {
     );
   }
 
+  if (screen === 'shape_editor') {
+    const activePack = save.packs.find((p) => p.id === save.activePackId) ?? save.packs[0] ?? null;
+    const availableTypes = resolveActiveShapeTypes(activePack?.types ?? save.customShapeTypes ?? [], activePack?.deletedTypeIds ?? []);
+    return (
+      <ShapeEditor
+        initialShape={shapeEditorDraft}
+        activePackName={activePack?.name ?? 'Default Game Pack'}
+        availableTypes={availableTypes}
+        onSave={(savedShape) => {
+          updateSave((prev) => {
+            let packs = [...prev.packs];
+            let target = packs.find((p) => p.id === prev.activePackId) ?? packs[0];
+            if (!target) {
+              target = createGamePack('My Game Pack', 'Custom tanks and shapes.', { includeVanilla: true });
+              packs.push(target);
+            }
+            const updatedPack = addOrUpdateShapeInPack(target, { ...savedShape, packId: target.id });
+            packs = packs.map((p) => (p.id === updatedPack.id ? updatedPack : p));
+            return {
+              ...prev,
+              packs,
+              activePackId: updatedPack.id,
+              loadedPackIds: Array.from(new Set([...prev.loadedPackIds, updatedPack.id])),
+              customShapes: updatedPack.shapes ?? [],
+            };
+          });
+          setShapeEditorDraft(savedShape);
+        }}
+        onRestoreVanilla={(restored) => {
+          if (!restored.replacesStockKind) return;
+          updateSave((prev) => {
+            const target = prev.packs.find((p) => p.id === prev.activePackId) ?? prev.packs[0];
+            if (!target) return prev;
+            const updated = restoreVanillaShapeInPack(target, restored.replacesStockKind!);
+            return {
+              ...prev,
+              packs: prev.packs.map((p) => (p.id === updated.id ? updated : p)),
+              customShapes: updated.shapes ?? [],
+            };
+          });
+        }}
+        onClose={() => setScreen('garage')}
+      />
+    );
+  }
+
   if (screen === 'garage') {
     return (
       <GarageView
@@ -303,6 +354,10 @@ export default function App() {
             updateEditorDraft(copy);
           }
           setScreen('editor');
+        }}
+        onEditShape={(shape) => {
+          setShapeEditorDraft(shape);
+          setScreen('shape_editor');
         }}
         onBack={() => setScreen('menu')}
       />

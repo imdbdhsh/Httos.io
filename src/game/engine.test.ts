@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyTankRole } from './ai.ts';
+import { BOT_NAMES, classifyTankRole } from './ai.ts';
+import { getActiveStatDefinitions, getStatCapForTank } from './constants.ts';
 import { GameEngine } from './engine.ts';
-import { TANK_CLASSES } from './tanks.ts';
+import { getRegisteredModTanks, registerMod, unregisterMod } from './modRegistry.ts';
+import { upgradeTankStat } from './progression.ts';
+import { TANK_CLASSES, validateAndSanitizeTankConfig } from './tanks.ts';
 import type { ArenaConfig } from '../types/game.ts';
 
 const TEST_CONFIG: ArenaConfig = {
@@ -271,28 +274,43 @@ test('Healing bullets restore friendly HP without damaging them, and Vitalizer a
   assert.ok(shape.hp < beforeShapeHp, 'Expected Vitalizer aura to damage nearby shape');
 });
 
-test('Custom tanks are strictly blocked outside Sandbox and blue explosion / poison abilities work', () => {
+test('Custom tanks are blocked when disabled or NoCheats, allowed in Custom FFA/Team/Sandbox when enabled', () => {
   const custom = {
     ...TANK_CLASSES.tank,
     id: 'custom_test_1',
     name: 'Test Blaster',
     isCustom: true,
+    unlockLevel: 60,
     abilities: [
       { id: 'ab_exp', type: 'explosion' as const, enabled: true, activation: 'active' as const, cooldown: 3, duration: 0.5, radius: 190, strength: 60, color: '#3b82f6' },
       { id: 'ab_poi', type: 'poison' as const, enabled: true, activation: 'active' as const, cooldown: 3, duration: 3, radius: 220, strength: 20, color: '#84cc16' },
     ],
   };
 
-  // Non-sandbox must reject custom tank
-  const ffaEngine = new GameEngine({ ...TEST_CONFIG, mode: 'ffa', botCount: 0, shapeDensity: 0 }, {}, true);
-  ffaEngine.customTanks = [custom];
-  const ffaPlayer = ffaEngine.spawnPlayer('NoCheat', custom.id, 'blue', custom);
-  assert.notEqual(ffaPlayer.classId, custom.id);
-  assert.equal(ffaPlayer.customConfig, undefined);
+  // Stock-only FFA (allowCustomTanks: false) must reject custom tank
+  const stockFfa = new GameEngine({ ...TEST_CONFIG, mode: 'ffa', allowCustomTanks: false, botCount: 0, shapeDensity: 0 }, {}, true);
+  stockFfa.setActiveCustomTanks([custom]);
+  const stockPlayer = stockFfa.spawnPlayer('StockOnly', custom.id, 'blue', custom);
+  assert.notEqual(stockPlayer.classId, custom.id);
+  assert.equal(stockPlayer.customConfig, undefined);
+
+  // No Cheats FFA must reject custom tank even if allowCustomTanks is true
+  const noCheatsFfa = new GameEngine({ ...TEST_CONFIG, mode: 'ffa', allowCustomTanks: true, noCheats: true, botCount: 0, shapeDensity: 0 }, {}, true);
+  noCheatsFfa.setActiveCustomTanks([custom]);
+  const ncPlayer = noCheatsFfa.spawnPlayer('NoCheat', custom.id, 'blue', custom);
+  assert.notEqual(ncPlayer.classId, custom.id);
+  assert.equal(ncPlayer.customConfig, undefined);
+
+  // Custom FFA lobby with allowCustomTanks: true allows custom tank & auto-expands level cap
+  const customFfa = new GameEngine({ ...TEST_CONFIG, mode: 'ffa', allowCustomTanks: true, noCheats: false, botCount: 0, shapeDensity: 0 }, {}, true);
+  customFfa.setActiveCustomTanks([custom]);
+  assert.ok(customFfa.effectiveLevelLimit >= 60, `Expected auto-expanded level cap >= 60, got ${customFfa.effectiveLevelLimit}`);
+  const cfPlayer = customFfa.spawnPlayer('CustomFFA', custom.id, 'blue', custom);
+  assert.equal(cfPlayer.classId, custom.id);
 
   // Sandbox allows custom tank + abilities
   const sbEngine = new GameEngine({ ...TEST_CONFIG, mode: 'sandbox', allowCustomTanks: true, botCount: 0, shapeDensity: 0 }, {}, true);
-  sbEngine.customTanks = [custom];
+  sbEngine.setActiveCustomTanks([custom]);
   const sbPlayer = sbEngine.spawnPlayer('Builder', custom.id, 'blue', custom);
   assert.equal(sbPlayer.classId, custom.id);
 
@@ -460,6 +478,163 @@ test('spawnPlayer applies 20% XP and level carryover', () => {
   assert.ok(player.level >= 6, `Expected at least level 6 carried over, got ${player.level}`);
   assert.ok(player.upgradePoints > 0, 'Carried level should grant upgrade points');
 });
+
+test('BOT_NAMES has 30 unique realistic names and spawnBot avoids duplicate/player names', () => {
+  assert.equal(BOT_NAMES.length, 30);
+  assert.equal(new Set(BOT_NAMES.map((n) => n.toLowerCase())).size, 30);
+
+  const engine = new GameEngine({ ...TEST_CONFIG, mode: 'ffa', botCount: 0, shapeDensity: 0 }, {}, true);
+  engine.initializeWorld(false);
+  // Spawn a real player whose name matches one of the bot names
+  engine.spawnPlayer(BOT_NAMES[0], 'tank', 'blue');
+
+  const spawnedNames = new Set<string>();
+  for (let i = 0; i < 29; i++) {
+    const bot = engine.spawnBot('balanced', 'normal');
+    assert.notEqual(bot.name.toLowerCase(), BOT_NAMES[0].toLowerCase(), 'Bot must never impersonate a connected player');
+    assert.equal(spawnedNames.has(bot.name.toLowerCase()), false, `Duplicate active bot name: ${bot.name}`);
+    spawnedNames.add(bot.name.toLowerCase());
+  }
+});
+
+test('killerType distinguishes bot vs real player and teamKills persist across respawns', () => {
+  let lastDeath: { killerName: string; killerType?: string } | null = null;
+  const engine = new GameEngine(
+    { ...TEST_CONFIG, mode: 'two_teams', teamColors: ['blue', 'red'], botCount: 0, shapeDensity: 0 },
+    {
+      onPlayerDeath: (summary) => {
+        lastDeath = { killerName: summary.killerName, killerType: summary.killerType };
+      },
+    },
+    false,
+  );
+  engine.initializeWorld(false);
+
+  const victim = engine.spawnPlayer('Target', 'tank', 'blue');
+  victim.x = 1000;
+  victim.y = 1000;
+  victim.invincibleTimer = 0;
+  victim.hp = 1;
+  const bot = engine.spawnBot('aggressive', 'normal');
+  bot.teamId = 'team_red';
+  bot.teamColor = 'red';
+
+  // Bot projectile kills victim
+  const p = engine.projectiles.find((pr) => !pr.active)!;
+  p.active = true;
+  p.ownerId = bot.id;
+  p.teamId = bot.teamId;
+  p.teamColor = bot.teamColor;
+  p.type = 'bullet';
+  p.x = victim.x;
+  p.y = victim.y;
+  p.vx = 0;
+  p.vy = 0;
+  p.radius = 12;
+  p.hp = 50;
+  p.damage = 50;
+  p.age = 0;
+  p.lifespan = 2;
+
+  engine.update(1 / 60);
+  assert.ok(lastDeath, 'Expected death callback');
+  assert.equal((lastDeath as { killerType?: string }).killerType, 'bot');
+  const redTeamAfterBotKill = engine.getTeamScores().find((t) => t.color === 'red');
+  assert.equal(redTeamAfterBotKill?.kills, 1, 'Expected red team kills to increment to 1');
+
+  // Verify snapshot carries persistent teamKills even if victim respawns
+  const snap = engine.serializeSnapshot();
+  assert.equal(snap.teamKills.red, 1);
+
+  // Now test real player killerType
+  const victim2 = engine.spawnPlayer('VictimTwo', 'tank', 'blue');
+  victim2.teamId = 'team_blue';
+  victim2.teamColor = 'blue';
+  victim2.x = 1100;
+  victim2.y = 1000;
+  const killerPlayer = engine.spawnPlayer('HumanAce', 'tank', 'red');
+  killerPlayer.teamId = 'team_red';
+  killerPlayer.teamColor = 'red';
+  victim2.invincibleTimer = 0;
+  victim2.hp = 1;
+  const p2 = engine.projectiles.find((pr) => !pr.active && pr !== p)!;
+  p2.hitTargets?.clear();
+  p2.active = true;
+  p2.ownerId = killerPlayer.id;
+  p2.teamId = killerPlayer.teamId;
+  p2.teamColor = killerPlayer.teamColor;
+  p2.type = 'bullet';
+  p2.x = victim2.x;
+  p2.y = victim2.y;
+  p2.vx = 0;
+  p2.vy = 0;
+  p2.radius = 12;
+  p2.hp = 50;
+  p2.damage = 50;
+  p2.age = 0;
+  p2.lifespan = 2;
+
+  lastDeath = null;
+  engine.update(1 / 60);
+  assert.equal((lastDeath as { killerType?: string } | null)?.killerType, 'player');
+  assert.equal(engine.serializeSnapshot().teamKills.red, 2);
+});
+
+test('Custom enabledUpgrades, statCapOverride, statCaps, and textDecorations work and survive validation', () => {
+  const raw = {
+    ...TANK_CLASSES.tank,
+    id: 'custom_upg_1',
+    name: 'FlexMedic',
+    isCustom: true,
+    enabledUpgrades: ['healingPower', 'reload', 'bulletDamage'],
+    statCapOverride: 9,
+    statCaps: { healingPower: 12 },
+    textDecorations: [
+      { id: 't1', char: '+', color: '#22c55e', x: 0, y: 0, size: 20, rotation: 0, visible: true },
+      { id: 't2', char: 'MED', color: '#ffffff', x: 0, y: 12, size: 12, rotation: 0, visible: true },
+    ],
+  };
+
+  const check = validateAndSanitizeTankConfig(raw);
+  assert.equal(check.valid, true);
+  assert.ok(check.config);
+  const cfg = check.config!;
+  assert.equal(cfg.textDecorations?.length, 2);
+  assert.equal(cfg.textDecorations?.[1].char, 'MED');
+
+  const defs = getActiveStatDefinitions(cfg);
+  assert.deepEqual(
+    defs.map((d) => d.key),
+    ['bulletDamage', 'reload', 'healingPower'],
+  );
+  assert.equal(getStatCapForTank(cfg, 'reload'), 9);
+  assert.equal(getStatCapForTank(cfg, 'healingPower'), 12);
+
+  // progression.ts respects disabled maxHealth and custom cap on healingPower
+  const engine = new GameEngine({ ...TEST_CONFIG, mode: 'sandbox', botCount: 0, shapeDensity: 0 }, {}, true);
+  engine.setActiveCustomTanks([cfg]);
+  const tank = engine.spawnPlayer('Tester', cfg.id, 'green', cfg);
+  tank.upgradePoints = 20;
+  assert.equal(upgradeTankStat(tank, 'maxHealth', cfg), false);
+  for (let i = 0; i < 12; i++) {
+    assert.equal(upgradeTankStat(tank, 'healingPower', cfg), true);
+  }
+  assert.equal(upgradeTankStat(tank, 'healingPower', cfg), false, 'Should stop at custom cap 12');
+});
+
+test('modRegistry validates and registers source-code mods cleanly', () => {
+  const res = registerMod({
+    id: 'unit-test-mod',
+    name: 'Unit Test Mod',
+    version: '1.0.0',
+    tanks: [{ ...TANK_CLASSES.tank, id: 'mod_tank_1', name: 'Mod Tank', isCustom: true }],
+  });
+  assert.equal(res.ok, true);
+  assert.ok(getRegisteredModTanks().some((t) => t.id === 'mod_tank_1'));
+  assert.equal(unregisterMod('unit-test-mod'), true);
+  assert.equal(registerMod({ id: 'bad id!', name: 'Bad', version: '1.0.0' }).ok, false);
+});
+
 
 
 

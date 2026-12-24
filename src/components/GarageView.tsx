@@ -11,6 +11,7 @@ import {
   Plus,
   Replace,
   Search,
+  Sparkles,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -34,22 +35,25 @@ import {
   toggleStarterTank,
 } from '../game/packs.ts';
 import { drawTankPreview } from '../game/renderer.ts';
+import { createDefaultCustomShape } from '../game/shapes.ts';
 import { ALL_TANK_LIST } from '../game/tanks.ts';
-import type { ColorblindPattern, PlayerSaveData, TankClassConfig } from '../types/game.ts';
+import type { ColorblindPattern, CustomShapeConfig, PlayerSaveData, TankClassConfig } from '../types/game.ts';
 import { PackManagerModal } from './PackManagerModal.tsx';
+import { ShapeCollectionModal } from './ShapeCollectionModal.tsx';
 import { TankUpgradeTree } from './TankUpgradeTree.tsx';
 
 interface GarageViewProps {
   save: PlayerSaveData;
   onUpdateSave: (updater: (prev: PlayerSaveData) => PlayerSaveData) => void;
   onEditTank?: (tank: TankClassConfig) => void;
+  onEditShape?: (shape: CustomShapeConfig) => void;
   onBack: () => void;
 }
 
 type SortKey = 'name' | 'level' | 'tier' | 'pack';
 type FilterMode = 'all' | 'custom' | 'starter' | 'unlinked' | string;
 
-export const GarageView: React.FC<GarageViewProps> = ({ save, onUpdateSave, onEditTank, onBack }) => {
+export const GarageView: React.FC<GarageViewProps> = ({ save, onUpdateSave, onEditTank, onEditShape, onBack }) => {
   const [selectedPackView, setSelectedPackView] = useState<string>(() =>
     save.activePackId && save.packs.some((p) => p.id === save.activePackId)
       ? save.activePackId
@@ -64,9 +68,10 @@ export const GarageView: React.FC<GarageViewProps> = ({ save, onUpdateSave, onEd
   const [compareB, setCompareB] = useState<string>('overlord');
   const [showCompare, setShowCompare] = useState(false);
   const [showTree, setShowTree] = useState(false);
+  const [showShapeCollection, setShowShapeCollection] = useState(false);
 
   const [showPackManager, setShowPackManager] = useState(false);
-  const [packModalTab, setPackModalTab] = useState<'packs' | 'tanks' | 'replace'>('packs');
+  const [packModalTab, setPackModalTab] = useState<'packs' | 'tanks' | 'shapes' | 'types' | 'content' | 'replace'>('packs');
   const [replaceTargetId, setReplaceTargetId] = useState<string | null>(null);
   const [clipboardTank, setClipboardTank] = useState<TankClassConfig | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -339,6 +344,24 @@ export const GarageView: React.FC<GarageViewProps> = ({ save, onUpdateSave, onEd
 
           <button
             type="button"
+            onClick={() => setShowShapeCollection(true)}
+            className="min-h-[40px] px-3 rounded-lg bg-purple-500/15 border border-purple-500/40 text-purple-800 dark:text-purple-200 hover:bg-purple-500/25 text-xs font-bold flex items-center gap-1.5"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Shapes</span>
+          </button>
+          {onEditShape && (
+            <button
+              type="button"
+              onClick={() => onEditShape(createDefaultCustomShape('New Custom Shape', { packId: activePack?.id }))}
+              className="min-h-[40px] px-3 rounded-lg bg-sky-500/15 border border-sky-500/40 text-sky-800 dark:text-sky-200 hover:bg-sky-500/25 text-xs font-bold flex items-center gap-1.5"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>Shape Editor</span>
+            </button>
+          )}
+          <button
+            type="button"
             onClick={() => {
               setPackModalTab('packs');
               setReplaceTargetId(null);
@@ -347,7 +370,7 @@ export const GarageView: React.FC<GarageViewProps> = ({ save, onUpdateSave, onEd
             className="min-h-[40px] px-3 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25 text-xs font-bold flex items-center gap-1.5"
           >
             <FolderOpen className="w-4 h-4" />
-            <span>Packs</span>
+            <span>Game Packs</span>
           </button>
           <button
             type="button"
@@ -659,10 +682,28 @@ export const GarageView: React.FC<GarageViewProps> = ({ save, onUpdateSave, onEd
           initialReplaceTargetId={replaceTargetId}
           onUpdateSave={onUpdateSave}
           onSelectTankForEdit={onEditTank}
+          onOpenShapeEditor={onEditShape}
+          onOpenShapeCollection={() => setShowShapeCollection(true)}
           onClose={() => {
             setShowPackManager(false);
             setReplaceTargetId(null);
           }}
+        />
+      )}
+
+      {showShapeCollection && (
+        <ShapeCollectionModal
+          customShapes={activePack?.shapes ?? save.customShapes ?? []}
+          customTypes={activePack?.types ?? save.customShapeTypes ?? []}
+          onEditShape={
+            onEditShape
+              ? (shape) => {
+                  setShowShapeCollection(false);
+                  onEditShape(shape);
+                }
+              : undefined
+          }
+          onClose={() => setShowShapeCollection(false)}
         />
       )}
     </div>

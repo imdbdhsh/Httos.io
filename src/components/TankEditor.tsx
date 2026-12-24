@@ -27,6 +27,7 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Type,
   Undo2,
   Unlock,
   Upload,
@@ -35,9 +36,13 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  ALL_STAT_DEFINITIONS,
   HARD_MAX_PLAYER_LEVEL,
+  MAX_CUSTOM_STAT_CAP,
+  MIN_CUSTOM_STAT_CAP,
   PROGRESSION_TIERS,
   TEAM_COLORS,
+  getStatCapForTank,
 } from '../game/constants.ts';
 import {
   DEFAULT_PACK_ID,
@@ -51,13 +56,18 @@ import {
   removeUpgradeLink,
   toggleStarterTank,
 } from '../game/packs.ts';
+import { darkenHexColor } from '../game/physics.ts';
 import {
   drawBarrel,
+  drawBulletShape,
   drawDecorativePart,
+  drawMedicPlusIcon,
   drawTankBodyShape,
   drawTankPreview,
+  drawTankTextDecorations,
 } from '../game/renderer.ts';
 import { ALL_TANK_LIST, validateAndSanitizeTankConfig } from '../game/tanks.ts';
+import { TankPowersSection } from './TankPowersSection.tsx';
 import type {
   AbilityActivation,
   AbilityType,
@@ -70,8 +80,10 @@ import type {
   LayerGroup,
   PlayerSaveData,
   ProjectileType,
+  StatKey,
   TankAbilityConfig,
   TankClassConfig,
+  TankTextDecoration,
   WeaponBehavior,
 } from '../types/game.ts';
 import { PackManagerModal } from './PackManagerModal.tsx';
@@ -89,11 +101,12 @@ type SelectionRef =
   | { kind: 'body' }
   | { kind: 'barrel'; id: string }
   | { kind: 'deco'; id: string }
+  | { kind: 'text'; id: string }
   | null;
 
 type DragMode =
   | { type: 'pan'; startX: number; startY: number; origPanX: number; origPanY: number }
-  | { type: 'move'; sel: { kind: 'barrel' | 'deco'; id: string }; startWX: number; startWY: number; origX: number; origY: number }
+  | { type: 'move'; sel: { kind: 'barrel' | 'deco' | 'text'; id: string }; startWX: number; startWY: number; origX: number; origY: number }
   | { type: 'resize'; sel: { kind: 'barrel' | 'deco'; id: string }; origLen: number; origW: number }
   | { type: 'rotate'; sel: { kind: 'barrel' | 'deco'; id: string } };
 
@@ -290,9 +303,12 @@ export const TankEditor: React.FC<TankEditorProps> = ({
     appearance: true,
     combat: true,
     stats: false,
+    upgrades: false,
+    powers: true,
     abilities: false,
     progression: true,
   });
+  const [pendingImportTank, setPendingImportTank] = useState<TankClassConfig | null>(null);
 
   // Inline layer rename
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
@@ -526,14 +542,14 @@ export const TankEditor: React.FC<TankEditorProps> = ({
       // Barrels
       for (const b of tank.barrels) {
         if (b.visible === false || (b.groupId && hiddenGroups.has(b.groupId))) continue;
-        drawBarrel(ctx, b, 1, 0);
+        drawBarrel(ctx, b, 1, 0, undefined, tank.outlineColor);
       }
 
       // Body
       if (tank.bodyVisible !== false) {
         const col = TEAM_COLORS[save.selectedColor];
         ctx.fillStyle = tank.color || col.fill;
-        ctx.strokeStyle = col.stroke;
+        ctx.strokeStyle = tank.outlineColor || col.stroke;
         ctx.lineWidth = 3;
         ctx.lineJoin = 'round';
         drawTankBodyShape(ctx, tank.bodyShape, 0, 0, tank.bodySize, 0);
@@ -541,10 +557,19 @@ export const TankEditor: React.FC<TankEditorProps> = ({
         ctx.stroke();
       }
 
+      // Healer '+' center indicator
+      if (tank.isHealer && tank.bodyVisible !== false) {
+        const col = TEAM_COLORS[save.selectedColor];
+        drawMedicPlusIcon(ctx, tank.bodySize, col.fill, tank.outlineColor || col.stroke);
+      }
+
       // Decorative above
       for (const p of sortedParts) {
         if (p.zIndex >= 0) drawDecorativePart(ctx, p, 1, 0);
       }
+
+      // Text / character decorations
+      drawTankTextDecorations(ctx, tank.textDecorations, 1, 0);
 
       // Selection outline & interactive transform handles
       if (selection?.kind === 'body') {
@@ -623,6 +648,19 @@ export const TankEditor: React.FC<TankEditorProps> = ({
           ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 2 / zoom;
           ctx.stroke();
+        }
+      } else if (selection?.kind === 'text') {
+        const td = tank.textDecorations?.find((x) => x.id === selection.id);
+        if (td) {
+          const half = Math.max(12, (td.size || 18) * 0.7);
+          ctx.save();
+          ctx.translate(td.x, td.y);
+          if (td.rotation) ctx.rotate(td.rotation);
+          ctx.strokeStyle = '#10b981';
+          ctx.lineWidth = 2 / zoom;
+          ctx.setLineDash([4 / zoom, 3 / zoom]);
+          ctx.strokeRect(-half, -half * 0.75, half * 2, half * 1.5);
+          ctx.restore();
         }
       }
 
@@ -719,6 +757,18 @@ export const TankEditor: React.FC<TankEditorProps> = ({
           dragRef.current = { type: 'resize', sel: selection, origLen: d.width, origW: d.height };
           return;
         }
+      }
+    }
+
+    // 1.5 Hit test text decorations (reverse order)
+    const textParts = [...(tank.textDecorations ?? [])].filter((t) => t.visible !== false).reverse();
+    for (const td of textParts) {
+      const hitR = Math.max(14, (td.size || 18) * 0.8);
+      if (Math.hypot(wx - td.x, wy - td.y) <= hitR) {
+        setSelection({ kind: 'text', id: td.id });
+        undoSnapshotRef.current = structuredClone(tank);
+        dragRef.current = { type: 'move', sel: { kind: 'text', id: td.id }, startWX: wx, startWY: wy, origX: td.x, origY: td.y };
+        return;
       }
     }
 
@@ -846,6 +896,19 @@ export const TankEditor: React.FC<TankEditorProps> = ({
               offsetY: Math.round(Math.max(-50, Math.min(50, drag.origY + dly))),
             };
           }),
+        }));
+      } else if (drag.sel.kind === 'text') {
+        setTank((prev) => ({
+          ...prev,
+          textDecorations: (prev.textDecorations ?? []).map((td) =>
+            td.id === drag.sel.id
+              ? {
+                  ...td,
+                  x: Math.round(Math.max(-120, Math.min(120, drag.origX + (wx - drag.startWX)))),
+                  y: Math.round(Math.max(-120, Math.min(120, drag.origY + (wy - drag.startWY)))),
+                }
+              : td,
+          ),
         }));
       } else {
         setTank((prev) => ({
@@ -998,13 +1061,41 @@ export const TankEditor: React.FC<TankEditorProps> = ({
     });
   };
 
-  const duplicateSelection = (sel: { kind: 'barrel' | 'deco'; id: string }) => {
+  const addTextDecoration = (initialChar = 'A') => {
+    if ((tank.textDecorations?.length ?? 0) >= 32) {
+      flashNote('Maximum 32 text objects reached');
+      return;
+    }
+    const nextText: TankTextDecoration = {
+      id: genId('txt'),
+      char: initialChar,
+      color: '#ffffff',
+      x: 0,
+      y: 0,
+      size: 18,
+      rotation: 0,
+      visible: true,
+    };
+    commitTank((prev) => ({
+      ...prev,
+      textDecorations: [...(prev.textDecorations ?? []), nextText],
+    }));
+    setSelection({ kind: 'text', id: nextText.id });
+  };
+
+  const duplicateSelection = (sel: { kind: 'barrel' | 'deco' | 'text'; id: string }) => {
     if (sel.kind === 'barrel') {
       const src = tank.barrels.find((b) => b.id === sel.id);
       if (!src || tank.barrels.length >= 24) return;
       const copy: BarrelConfig = { ...structuredClone(src), id: genId('b'), angleOffset: src.angleOffset + Math.PI / 6 };
       commitTank((prev) => ({ ...prev, barrels: [...prev.barrels, copy] }));
       setSelection({ kind: 'barrel', id: copy.id });
+    } else if (sel.kind === 'text') {
+      const src = tank.textDecorations?.find((t) => t.id === sel.id);
+      if (!src) return;
+      const copy: TankTextDecoration = { ...structuredClone(src), id: genId('txt'), x: src.x + 8, y: src.y + 8 };
+      commitTank((prev) => ({ ...prev, textDecorations: [...(prev.textDecorations ?? []), copy] }));
+      setSelection({ kind: 'text', id: copy.id });
     } else {
       const src = tank.decorativeParts?.find((d) => d.id === sel.id);
       if (!src) return;
@@ -1014,13 +1105,16 @@ export const TankEditor: React.FC<TankEditorProps> = ({
     }
   };
 
-  const deleteSelection = (sel: { kind: 'barrel' | 'deco'; id: string }) => {
+  const deleteSelection = (sel: { kind: 'barrel' | 'deco' | 'text'; id: string }) => {
     if (sel.kind === 'barrel') {
       if (tank.barrels.length <= 1) {
         flashNote('Tank must keep at least 1 barrel');
         return;
       }
       commitTank((prev) => ({ ...prev, barrels: prev.barrels.filter((b) => b.id !== sel.id) }));
+      setSelection({ kind: 'body' });
+    } else if (sel.kind === 'text') {
+      commitTank((prev) => ({ ...prev, textDecorations: (prev.textDecorations ?? []).filter((t) => t.id !== sel.id) }));
       setSelection({ kind: 'body' });
     } else {
       commitTank((prev) => ({ ...prev, decorativeParts: (prev.decorativeParts ?? []).filter((d) => d.id !== sel.id) }));
@@ -1030,6 +1124,7 @@ export const TankEditor: React.FC<TankEditorProps> = ({
 
   const selectedBarrel = selection?.kind === 'barrel' ? tank.barrels.find((b) => b.id === selection.id) ?? null : null;
   const selectedDeco = selection?.kind === 'deco' ? tank.decorativeParts?.find((d) => d.id === selection.id) ?? null : null;
+  const selectedText = selection?.kind === 'text' ? tank.textDecorations?.find((t) => t.id === selection.id) ?? null : null;
 
   const updateBarrel = (patch: Partial<BarrelConfig>) => {
     if (!selectedBarrel) return;
@@ -1047,35 +1142,103 @@ export const TankEditor: React.FC<TankEditorProps> = ({
     }), false);
   };
 
+  const updateTextDeco = (patch: Partial<TankTextDecoration>) => {
+    if (!selectedText) return;
+    commitTank((prev) => ({
+      ...prev,
+      textDecorations: (prev.textDecorations ?? []).map((td) => (td.id === selectedText.id ? { ...td, ...patch } : td)),
+    }), false);
+  };
+
   const toggleSection = (key: string) => setOpenSections((p) => ({ ...p, [key]: !p[key] }));
 
   const handleExportSingleTank = () => {
-    const blob = new Blob([JSON.stringify(tank, null, 2)], { type: 'application/json' });
+    const payload = {
+      format: 'httos-io-tank',
+      version: 1,
+      exportedAt: Date.now(),
+      tank,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `${tank.name.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'tank'}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    flashNote(`Exported "${tank.name}"`);
   };
 
   const handleImportSingleTank = (file: File) => {
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const check = validateAndSanitizeTankConfig(JSON.parse(String(reader.result ?? '')));
+        const parsed = JSON.parse(String(reader.result ?? '')) as Record<string, unknown>;
+        const rawTank =
+          parsed && typeof parsed === 'object' && parsed.format === 'httos-io-tank' && parsed.tank
+            ? parsed.tank
+            : parsed;
+        const check = validateAndSanitizeTankConfig(rawTank);
         if (!check.valid || !check.config) {
           flashNote(check.error || 'Invalid tank JSON');
           return;
         }
-        commitTank(() => check.config!);
-        setSelection(check.config.barrels[0] ? { kind: 'barrel', id: check.config.barrels[0].id } : { kind: 'body' });
-        flashNote(`Imported "${check.config.name}"`);
+        setPendingImportTank(check.config);
       } catch {
-        flashNote('Could not parse JSON');
+        flashNote('Could not parse JSON file');
       }
     };
     reader.readAsText(file);
+  };
+
+  const confirmImportAsNew = () => {
+    if (!pendingImportTank) return;
+    const remappedId = genId('custom');
+    const nextTank: TankClassConfig = {
+      ...structuredClone(pendingImportTank),
+      id: remappedId,
+      packId: activePack?.id ?? pendingImportTank.packId,
+      isCustom: true,
+      barrels: pendingImportTank.barrels.map((b) => ({ ...b, id: genId('b') })),
+      decorativeParts: pendingImportTank.decorativeParts?.map((d) => ({ ...d, id: genId('dec') })),
+      textDecorations: pendingImportTank.textDecorations?.map((td) => ({ ...td, id: genId('txt') })),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    onUpdateSave((prev) => {
+      const targetPack = prev.packs.find((p) => p.id === prev.activePackId) ?? prev.packs[0] ?? createPack(DEFAULT_PACK_NAME, '', [], DEFAULT_PACK_ID);
+      const updatedPack = addTankToPack(targetPack, nextTank);
+      const exists = prev.packs.some((p) => p.id === updatedPack.id);
+      const nextPacks = exists
+        ? prev.packs.map((p) => (p.id === updatedPack.id ? updatedPack : p))
+        : [...prev.packs, updatedPack];
+      return {
+        ...prev,
+        packs: nextPacks,
+        activePackId: updatedPack.id,
+        customTanks: updatedPack.tanks,
+      };
+    });
+    setTank(nextTank);
+    setSelection(nextTank.barrels[0] ? { kind: 'barrel', id: nextTank.barrels[0].id } : { kind: 'body' });
+    setSaveState('saved');
+    setPendingImportTank(null);
+    flashNote(`Imported "${nextTank.name}" as new tank`);
+  };
+
+  const confirmImportReplaceCurrent = () => {
+    if (!pendingImportTank) return;
+    const replaced: TankClassConfig = {
+      ...structuredClone(pendingImportTank),
+      id: tank.id,
+      packId: tank.packId ?? activePack?.id,
+      isCustom: true,
+      updatedAt: Date.now(),
+    };
+    commitTank(() => replaced);
+    setSelection(replaced.barrels[0] ? { kind: 'barrel', id: replaced.barrels[0].id } : { kind: 'body' });
+    setPendingImportTank(null);
+    flashNote(`Replaced current tank with "${replaced.name}"`);
   };
 
   const allLinkCandidates = useMemo(() => {
@@ -1262,7 +1425,7 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                     leftTab === 'library' ? 'bg-sky-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  <Sparkles className="w-3.5 h-3.5" /> Library
+                  <Plus className="w-3.5 h-3.5" /> Add Objects
                 </button>
               </div>
               <button
@@ -1464,6 +1627,51 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                     })}
                   </div>
 
+                  {/* Text / Character Objects */}
+                  <div className="flex items-center justify-between pt-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Text / Chars ({tank.textDecorations?.length ?? 0})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => addTextDecoration('A')}
+                      className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-0.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add
+                    </button>
+                  </div>
+                  <div className="space-y-1">
+                    {(tank.textDecorations ?? []).map((td) => {
+                      const isSel = selection?.kind === 'text' && selection.id === td.id;
+                      return (
+                        <div
+                          key={td.id}
+                          onClick={() => setSelection({ kind: 'text', id: td.id })}
+                          className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border cursor-pointer text-xs ${
+                            isSel
+                              ? 'border-emerald-500 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-semibold'
+                              : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 truncate flex-1">
+                            <span
+                              className="w-4 h-4 rounded text-[10px] font-extrabold flex items-center justify-center border border-slate-300 dark:border-slate-600 bg-slate-800 shrink-0"
+                              style={{ color: td.color }}
+                            >
+                              {Array.from(td.char || 'A')[0]}
+                            </span>
+                            <span className="truncate">{td.char || 'Text'}</span>
+                          </span>
+                          <div className="flex items-center shrink-0">
+                            <button type="button" onClick={(e) => { e.stopPropagation(); commitTank((p) => ({ ...p, textDecorations: (p.textDecorations ?? []).map((x) => (x.id === td.id ? { ...x, visible: x.visible === false } : x)) })); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700">{td.visible === false ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}</button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); duplicateSelection({ kind: 'text', id: td.id }); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700"><Copy className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); deleteSelection({ kind: 'text', id: td.id }); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-red-100 dark:hover:bg-red-950 text-red-500"><Trash2 className="w-3 h-3" /></button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
                   {/* Layer Groups */}
                   <div className="flex items-center justify-between pt-2">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
@@ -1536,21 +1744,41 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                       ))}
                     </div>
                   </div>
-                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={handleExportSingleTank}
-                      className="min-h-[42px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center justify-center gap-1"
-                    >
-                      <Download className="w-3.5 h-3.5" /> Export
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => importRef.current?.click()}
-                      className="min-h-[42px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center justify-center gap-1"
-                    >
-                      <Upload className="w-3.5 h-3.5" /> Import
-                    </button>
+                  <div>
+                    <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1.5 flex items-center gap-1">
+                      <Type className="w-3 h-3" /> Text & Characters
+                    </h4>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {['A', '+', '★', '!', 'X', 'HP'].map((ch) => (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() => addTextDecoration(ch)}
+                          className="min-h-[38px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 hover:border-emerald-500 text-xs font-extrabold"
+                        >
+                          + {ch}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                    <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Single Tank JSON</h4>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleExportSingleTank}
+                        className="min-h-[42px] rounded-lg border border-slate-300 dark:border-slate-700 hover:border-sky-500 text-xs font-semibold flex items-center justify-center gap-1"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Export
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => importRef.current?.click()}
+                        className="min-h-[42px] rounded-lg border border-slate-300 dark:border-slate-700 hover:border-sky-500 text-xs font-semibold flex items-center justify-center gap-1"
+                      >
+                        <Upload className="w-3.5 h-3.5" /> Import
+                      </button>
+                    </div>
                     <input
                       ref={importRef}
                       type="file"
@@ -1667,7 +1895,7 @@ export const TankEditor: React.FC<TankEditorProps> = ({
             <div className="flex items-center justify-between px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">
               <span className="text-xs font-bold flex items-center gap-1.5">
                 <Sliders className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                Properties · {selectedBarrel ? 'Barrel' : selectedDeco ? 'Decorative' : 'Tank Body'}
+                Properties · {selectedBarrel ? 'Barrel' : selectedText ? 'Text / Character' : selectedDeco ? 'Decorative' : 'Tank Body'}
               </span>
               <button
                 type="button"
@@ -1680,7 +1908,7 @@ export const TankEditor: React.FC<TankEditorProps> = ({
 
             <div className="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
               {/* TRANSFORM SECTION */}
-              {(selectedBarrel || selectedDeco) && (
+              {(selectedBarrel || selectedDeco || selectedText) && (
                 <PropSection title="Transform" open={openSections.transform} onToggle={() => toggleSection('transform')}>
                   {selectedBarrel && (
                     <div className="space-y-2">
@@ -1701,13 +1929,47 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                       <NumSlider label="Layer Order (Z)" value={selectedDeco.zIndex} min={-20} max={20} step={1} def={1} onChange={(v) => updateDeco({ zIndex: v })} />
                     </div>
                   )}
+                  {selectedText && (
+                    <div className="space-y-2">
+                      <label className="block">
+                        <span className="text-[11px] font-semibold text-slate-500">Character / Text (up to 16 chars)</span>
+                        <input
+                          type="text"
+                          maxLength={16}
+                          value={selectedText.char}
+                          onChange={(e) => updateTextDeco({ char: e.target.value })}
+                          className="mt-1 w-full h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-bold"
+                        />
+                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-500">Color</span>
+                        <input
+                          type="color"
+                          value={selectedText.color}
+                          onChange={(e) => updateTextDeco({ color: e.target.value })}
+                          className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"
+                        />
+                      </div>
+                      <NumSlider label="Size" value={selectedText.size} min={8} max={72} step={1} def={18} onChange={(v) => updateTextDeco({ size: v })} />
+                      <NumSlider label="Offset X" value={selectedText.x} min={-120} max={120} step={1} def={0} onChange={(v) => updateTextDeco({ x: v })} />
+                      <NumSlider label="Offset Y" value={selectedText.y} min={-120} max={120} step={1} def={0} onChange={(v) => updateTextDeco({ y: v })} />
+                      <NumSlider label="Rotation (deg)" value={Math.round(((selectedText.rotation ?? 0) * 180) / Math.PI)} min={-180} max={180} step={1} def={0} onChange={(v) => updateTextDeco({ rotation: (v * Math.PI) / 180 })} />
+                      <button
+                        type="button"
+                        onClick={() => deleteSelection({ kind: 'text', id: selectedText.id })}
+                        className="w-full min-h-[36px] rounded-lg border border-red-400/50 bg-red-500/10 text-red-600 dark:text-red-300 font-bold flex items-center justify-center gap-1"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete Text
+                      </button>
+                    </div>
+                  )}
                 </PropSection>
               )}
 
               {/* APPEARANCE SECTION */}
               <PropSection title="Appearance" open={openSections.appearance} onToggle={() => toggleSection('appearance')}>
                 {selectedBarrel ? (
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
                     <label className="block">
                       <span className="text-[11px] font-semibold text-slate-500">Barrel Shape</span>
                       <select
@@ -1722,23 +1984,76 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                     </label>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold text-slate-500">Barrel Color</span>
-                      <input type="color" value={selectedBarrel.color || '#94a3b8'} onChange={(e) => updateBarrel({ color: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                      <div className="flex items-center gap-1.5">
+                        <input type="color" aria-label="Barrel Fill Color" value={selectedBarrel.color || '#94a3b8'} onChange={(e) => updateBarrel({ color: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                        {selectedBarrel.color && (
+                          <button type="button" onClick={() => updateBarrel({ color: undefined })} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                            Reset
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <label className="block">
-                      <span className="text-[11px] font-semibold text-slate-500">Bullet Shape</span>
-                      <select
-                        value={selectedBarrel.bulletShape || 'circle'}
-                        onChange={(e) => updateBarrel({ bulletShape: e.target.value as BulletShape })}
-                        className="mt-1 w-full min-h-[38px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
-                      >
-                        {(['circle', 'square', 'triangle', 'pentagon', 'star', 'diamond'] as BulletShape[]).map((s) => (
-                          <option key={s} value={s}>{s}</option>
-                        ))}
-                      </select>
-                    </label>
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-slate-500">Bullet Color</span>
-                      <input type="color" value={selectedBarrel.bulletColor || '#38bdf8'} onChange={(e) => updateBarrel({ bulletColor: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                      <span className="text-[11px] font-semibold text-slate-500">Barrel Outline</span>
+                      <div className="flex items-center gap-1.5">
+                        <input type="color" aria-label="Barrel Outline Color" value={selectedBarrel.outlineColor || tank.outlineColor || '#334155'} onChange={(e) => updateBarrel({ outlineColor: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                        {selectedBarrel.outlineColor && (
+                          <button type="button" onClick={() => updateBarrel({ outlineColor: undefined })} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                      <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 block">Bullet Shape</span>
+                      <div className="grid grid-cols-3 gap-1">
+                        {(['circle', 'square', 'triangle', 'pentagon', 'star', 'diamond'] as BulletShape[]).map((s) => {
+                          const active = (selectedBarrel.bulletShape ?? tank.bulletShape ?? 'circle') === s;
+                          return (
+                            <button
+                              key={s}
+                              type="button"
+                              onClick={() => updateBarrel({ bulletShape: s })}
+                              className={`min-h-[30px] px-1.5 rounded-lg text-[10px] font-bold capitalize border transition-colors ${
+                                active
+                                  ? 'bg-sky-500 border-sky-500 text-white'
+                                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 hover:border-sky-400'
+                              }`}
+                            >
+                              {s}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-500">Bullet Color</span>
+                        <div className="flex items-center gap-1.5">
+                          <input type="color" aria-label="Barrel Bullet Color" value={selectedBarrel.bulletColor || tank.bulletColor || TEAM_COLORS[save.selectedColor].fill} onChange={(e) => updateBarrel({ bulletColor: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                          {selectedBarrel.bulletColor && (
+                            <button type="button" onClick={() => updateBarrel({ bulletColor: undefined })} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-500">Bullet Outline</span>
+                        <div className="flex items-center gap-1.5">
+                          <input type="color" aria-label="Barrel Bullet Outline Color" value={selectedBarrel.bulletOutlineColor || tank.bulletOutlineColor || darkenHexColor(selectedBarrel.bulletColor || tank.bulletColor || TEAM_COLORS[save.selectedColor].fill, 0.25)} onChange={(e) => updateBarrel({ bulletOutlineColor: e.target.value })} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                          {selectedBarrel.bulletOutlineColor && (
+                            <button type="button" onClick={() => updateBarrel({ bulletOutlineColor: undefined })} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <BulletPreviewCanvas
+                        shape={selectedBarrel.bulletShape ?? tank.bulletShape ?? 'circle'}
+                        fillColor={selectedBarrel.bulletColor || tank.bulletColor || (selectedBarrel.isHealing || tank.powers?.healingBullets?.enabled ? (tank.powers?.healingBullets?.color || '#22c55e') : TEAM_COLORS[save.selectedColor].fill)}
+                        outlineColor={selectedBarrel.bulletOutlineColor || tank.bulletOutlineColor}
+                        radius={selectedBarrel.bulletSizeOverride ? selectedBarrel.bulletSize : Math.max(3, selectedBarrel.width * 0.5)}
+                        isHealing={Boolean(selectedBarrel.isHealing || tank.powers?.healingBullets?.enabled)}
+                      />
                     </div>
                   </div>
                 ) : selectedDeco ? (
@@ -1767,7 +2082,7 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                     <NumSlider label="Opacity" value={selectedDeco.opacity ?? 1} min={0.1} max={1} step={0.05} def={1} onChange={(v) => updateDeco({ opacity: v })} />
                   </div>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
                     <label className="block">
                       <span className="text-[11px] font-semibold text-slate-500">Hull Shape</span>
                       <select
@@ -1782,9 +2097,87 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                     </label>
                     <NumSlider label="Body Size" value={tank.bodySize} min={14} max={42} step={1} def={24} onChange={(v) => commitTank((p) => ({ ...p, bodySize: v }), false)} />
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-slate-500">Body Color</span>
-                      <input type="color" value={tank.color || TEAM_COLORS[save.selectedColor].fill} onChange={(e) => commitTank((p) => ({ ...p, color: e.target.value }), false)} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                      <span className="text-[11px] font-semibold text-slate-500">Tank Color</span>
+                      <div className="flex items-center gap-1.5">
+                        <input type="color" aria-label="Custom Tank Color" value={tank.color || TEAM_COLORS[save.selectedColor].fill} onChange={(e) => commitTank((p) => ({ ...p, color: e.target.value }), false)} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                        {tank.color && (
+                          <button type="button" onClick={() => commitTank((p) => ({ ...p, color: undefined }))} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                            Reset
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500">Outline Color</span>
+                      <div className="flex items-center gap-1.5">
+                        <input type="color" aria-label="Custom Tank Outline Color" value={tank.outlineColor || TEAM_COLORS[save.selectedColor].stroke} onChange={(e) => commitTank((p) => ({ ...p, outlineColor: e.target.value }), false)} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                        {tank.outlineColor && (
+                          <button type="button" onClick={() => commitTank((p) => ({ ...p, outlineColor: undefined }))} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                      <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 block">Default Bullet Style</span>
+                      <div className="grid grid-cols-3 gap-1">
+                        {(['circle', 'square', 'triangle', 'pentagon', 'star', 'diamond'] as BulletShape[]).map((s) => {
+                          const active = (tank.bulletShape ?? 'circle') === s;
+                          return (
+                            <button
+                              key={s}
+                              type="button"
+                              onClick={() => commitTank((p) => ({ ...p, bulletShape: s }))}
+                              className={`min-h-[30px] px-1.5 rounded-lg text-[10px] font-bold capitalize border transition-colors ${
+                                active
+                                  ? 'bg-sky-500 border-sky-500 text-white'
+                                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 hover:border-sky-400'
+                              }`}
+                            >
+                              {s}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-500">Bullet Color</span>
+                        <div className="flex items-center gap-1.5">
+                          <input type="color" aria-label="Custom Default Bullet Color" value={tank.bulletColor || TEAM_COLORS[save.selectedColor].fill} onChange={(e) => commitTank((p) => ({ ...p, bulletColor: e.target.value }), false)} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                          {tank.bulletColor && (
+                            <button type="button" onClick={() => commitTank((p) => ({ ...p, bulletColor: undefined }))} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-500">Bullet Outline</span>
+                        <div className="flex items-center gap-1.5">
+                          <input type="color" aria-label="Custom Default Bullet Outline Color" value={tank.bulletOutlineColor || darkenHexColor(tank.bulletColor || TEAM_COLORS[save.selectedColor].fill, 0.25)} onChange={(e) => commitTank((p) => ({ ...p, bulletOutlineColor: e.target.value }), false)} className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer" />
+                          {tank.bulletOutlineColor && (
+                            <button type="button" onClick={() => commitTank((p) => ({ ...p, bulletOutlineColor: undefined }))} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <BulletPreviewCanvas
+                        shape={tank.bulletShape ?? 'circle'}
+                        fillColor={tank.bulletColor || (tank.powers?.healingBullets?.enabled ? (tank.powers?.healingBullets?.color || '#22c55e') : TEAM_COLORS[save.selectedColor].fill)}
+                        outlineColor={tank.bulletOutlineColor}
+                        radius={tank.barrels[0] ? (tank.barrels[0].bulletSizeOverride ? tank.barrels[0].bulletSize : Math.max(3, tank.barrels[0].width * 0.5)) : 10}
+                        isHealing={Boolean(tank.powers?.healingBullets?.enabled)}
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 pt-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(tank.isHealer)}
+                        onChange={(e) => commitTank((p) => ({ ...p, isHealer: e.target.checked }))}
+                        className="accent-emerald-600"
+                      />
+                      <span className="font-semibold">Healer / Medic "+" Icon</span>
+                    </label>
                   </div>
                 )}
               </PropSection>
@@ -1822,7 +2215,36 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                     <NumSlider label="Damage Mult" value={selectedBarrel.damageMultiplier} min={0} max={6} step={0.05} def={1} onChange={(v) => updateBarrel({ damageMultiplier: v })} />
                     <NumSlider label="Reload (s)" value={selectedBarrel.reloadTime} min={0.08} max={5} step={0.02} def={0.42} onChange={(v) => updateBarrel({ reloadTime: v })} />
                     <NumSlider label="Bullet Speed" value={selectedBarrel.bulletSpeed} min={80} max={1400} step={10} def={540} onChange={(v) => updateBarrel({ bulletSpeed: v })} />
-                    <NumSlider label="Bullet Size" value={selectedBarrel.bulletSize} min={3} max={40} step={0.5} def={9} onChange={(v) => updateBarrel({ bulletSize: v })} />
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-2 bg-slate-50/70 dark:bg-slate-950/60 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          {selectedBarrel.bulletSizeOverride ? 'Bullet Size (Custom)' : `Bullet Size (Auto: ${(selectedBarrel.width * 0.5).toFixed(1)}px)`}
+                        </span>
+                        {selectedBarrel.bulletSizeOverride && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateBarrel({
+                                bulletSizeOverride: false,
+                                bulletSize: Math.max(3, Math.round(selectedBarrel.width * 5) / 10),
+                              })
+                            }
+                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 hover:bg-sky-500/25"
+                          >
+                            Link to Width
+                          </button>
+                        )}
+                      </div>
+                      <NumSlider
+                        label="Bullet Size"
+                        value={selectedBarrel.bulletSizeOverride ? selectedBarrel.bulletSize : Math.max(3, Math.round(selectedBarrel.width * 5) / 10)}
+                        min={3}
+                        max={40}
+                        step={0.5}
+                        def={Math.max(3, Math.round(selectedBarrel.width * 5) / 10)}
+                        onChange={(v) => updateBarrel({ bulletSize: v, bulletSizeOverride: true })}
+                      />
+                    </div>
                     <NumSlider label="Penetration" value={selectedBarrel.penetration} min={1} max={100} step={1} def={12} onChange={(v) => updateBarrel({ penetration: v })} />
                     <NumSlider label="Recoil" value={selectedBarrel.recoil} min={0} max={350} step={5} def={30} onChange={(v) => updateBarrel({ recoil: v })} />
                     <NumSlider label="Spread" value={selectedBarrel.spread} min={0} max={1.5} step={0.01} def={0.04} onChange={(v) => updateBarrel({ spread: v })} />
@@ -1859,6 +2281,14 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                   <NumSlider label="Heal Power" value={tank.healingPowerMultiplier ?? 1} min={0.2} max={3.5} step={0.05} def={1} onChange={(v) => commitTank((p) => ({ ...p, healingPowerMultiplier: v }), false)} />
                   <NumSlider label="FOV Mult" value={tank.fovMultiplier} min={0.8} max={1.6} step={0.02} def={1} onChange={(v) => commitTank((p) => ({ ...p, fovMultiplier: v }), false)} />
                 </div>
+              </PropSection>
+
+              {/* POWERS (PASSIVE) */}
+              <PropSection title="Powers (Passive)" open={Boolean(openSections.powers)} onToggle={() => toggleSection('powers')}>
+                <TankPowersSection
+                  tank={tank}
+                  onChange={(powers) => commitTank((p) => ({ ...p, powers }), false)}
+                />
               </PropSection>
 
               {/* ABILITIES */}
@@ -2011,10 +2441,128 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                   </button>
                 </div>
               </PropSection>
+
+              {/* UPGRADES & LEVEL CAPS */}
+              <PropSection title="Upgrades & Caps" open={Boolean(openSections.upgrades)} onToggle={() => toggleSection('upgrades')}>
+                <div className="space-y-2.5">
+                  <NumSlider
+                    label="Default Stat Cap"
+                    value={tank.statCapOverride ?? 7}
+                    min={MIN_CUSTOM_STAT_CAP}
+                    max={MAX_CUSTOM_STAT_CAP}
+                    step={1}
+                    def={7}
+                    onChange={(v) => commitTank((p) => ({ ...p, statCapOverride: v }), false)}
+                  />
+                  <div className="space-y-1.5 pt-1 border-t border-slate-200 dark:border-slate-800">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Enabled Upgrades</span>
+                      <button
+                        type="button"
+                        onClick={() => commitTank((p) => ({ ...p, enabledUpgrades: undefined, statCaps: undefined, statCapOverride: undefined }))}
+                        className="text-[10px] font-bold text-sky-600 dark:text-sky-400 hover:underline"
+                      >
+                        Reset Defaults
+                      </button>
+                    </div>
+                    {ALL_STAT_DEFINITIONS.map((st) => {
+                      const defaultList = tank.isHealer
+                        ? (['healthRegen', 'maxHealth', 'bodyDamage', 'bulletSpeed', 'healingPower', 'reload', 'movementSpeed'] as StatKey[])
+                        : (['healthRegen', 'maxHealth', 'bodyDamage', 'bulletSpeed', 'bulletPenetration', 'bulletDamage', 'reload', 'movementSpeed'] as StatKey[]);
+                      const enabledList = tank.enabledUpgrades && tank.enabledUpgrades.length > 0 ? tank.enabledUpgrades : defaultList;
+                      const isEnabled = enabledList.includes(st.key);
+                      const curCap = getStatCapForTank(tank, st.key);
+                      return (
+                        <div key={st.key} className="flex items-center justify-between gap-2 py-1 px-1.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                          <label className="flex items-center gap-1.5 cursor-pointer min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              checked={isEnabled}
+                              onChange={(e) => {
+                                const next = e.target.checked
+                                  ? Array.from(new Set([...enabledList, st.key]))
+                                  : enabledList.filter((k) => k !== st.key);
+                                if (next.length === 0) {
+                                  flashNote('Keep at least 1 upgrade enabled');
+                                  return;
+                                }
+                                commitTank((p) => ({ ...p, enabledUpgrades: next }));
+                              }}
+                              className="accent-sky-600 shrink-0"
+                            />
+                            <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: st.color }} />
+                            <span className="text-[11px] font-semibold truncate">{st.label}</span>
+                          </label>
+                          {isEnabled && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextCap = Math.max(MIN_CUSTOM_STAT_CAP, curCap - 1);
+                                  commitTank((p) => ({ ...p, statCaps: { ...(p.statCaps ?? {}), [st.key]: nextCap } }));
+                                }}
+                                className="w-5 h-5 rounded bg-slate-200 dark:bg-slate-800 font-bold text-xs leading-none"
+                              >
+                                -
+                              </button>
+                              <span className="w-5 text-center font-mono text-[11px] font-bold tabular-nums">{curCap}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextCap = Math.min(MAX_CUSTOM_STAT_CAP, curCap + 1);
+                                  commitTank((p) => ({ ...p, statCaps: { ...(p.statCaps ?? {}), [st.key]: nextCap } }));
+                                }}
+                                className="w-5 h-5 rounded bg-slate-200 dark:bg-slate-800 font-bold text-xs leading-none"
+                              >
+                                +
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </PropSection>
             </div>
           </aside>
         )}
       </div>
+
+      {/* Single-Tank JSON Import Choice Modal (prevents silent overwrites) */}
+      {pendingImportTank && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-5 shadow-2xl space-y-3 text-xs">
+            <h3 className="font-display text-base font-bold">Import Tank JSON</h3>
+            <p className="text-slate-600 dark:text-slate-300">
+              Validated <strong>{pendingImportTank.name}</strong> ({pendingImportTank.barrels.length} barrel{pendingImportTank.barrels.length === 1 ? '' : 's'}). How would you like to import it?
+            </p>
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                onClick={confirmImportAsNew}
+                className="w-full h-10 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold"
+              >
+                Import as New Tank (Recommended)
+              </button>
+              <button
+                type="button"
+                onClick={confirmImportReplaceCurrent}
+                className="w-full h-10 rounded-xl border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 font-bold"
+              >
+                Replace Current Tank ({tank.name})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingImportTank(null)}
+                className="w-full h-9 rounded-xl bg-slate-100 dark:bg-slate-800 font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {packModalOpen && (
         <PackManagerModal
@@ -2101,3 +2649,57 @@ const NumSlider: React.FC<{
     />
   </div>
 );
+
+const BulletPreviewCanvas: React.FC<{
+  shape: BulletShape;
+  fillColor: string;
+  outlineColor?: string;
+  radius: number;
+  isHealing?: boolean;
+}> = ({ shape, fillColor, outlineColor, radius, isHealing }) => {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, c.width, c.height);
+    const drawR = Math.max(5, Math.min(20, radius * 1.15));
+    const cx = c.width / 2;
+    const cy = c.height / 2;
+    ctx.save();
+    ctx.fillStyle = fillColor;
+    ctx.strokeStyle = outlineColor || darkenHexColor(fillColor, 0.25);
+    ctx.lineWidth = 2.6;
+    ctx.lineJoin = 'round';
+    drawBulletShape(ctx, shape, cx, cy, drawR, 0);
+    ctx.fill();
+    ctx.stroke();
+    if (isHealing) {
+      const arm = Math.max(3, drawR * 0.52);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(1.8, drawR * 0.24);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx - arm, cy);
+      ctx.lineTo(cx + arm, cy);
+      ctx.moveTo(cx, cy - arm);
+      ctx.lineTo(cx, cy + arm);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }, [shape, fillColor, outlineColor, radius, isHealing]);
+
+  return (
+    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+      <div className="text-[10px] font-semibold text-slate-500">
+        <div>Bullet Preview</div>
+        <div className="font-mono text-slate-700 dark:text-slate-300">
+          {shape} · r={radius.toFixed(1)}px
+        </div>
+      </div>
+      <canvas ref={ref} width={56} height={56} className="w-12 h-12 shrink-0" />
+    </div>
+  );
+};
+

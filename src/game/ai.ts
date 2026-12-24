@@ -224,6 +224,11 @@ export function updateBotAI(
       s.kind !== 'alpha_pentagon' &&
       s.kind !== 'beta_pentagon' &&
       s.kind !== 'octagon' &&
+      s.kind !== 'nonagon' &&
+      s.kind !== 'decagon' &&
+      s.kind !== 'hendecagon' &&
+      s.kind !== 'dodecagon' &&
+      s.kind !== 'tridecagon' &&
       s.kind !== 'heptagon' &&
       s.kind !== 'crasher' &&
       s.kind !== 'sentry_crasher'
@@ -311,7 +316,17 @@ export function updateBotAI(
     const s = shapes[i];
     const dist = Math.hypot(s.x - bot.x, s.y - bot.y);
     if (dist > 680) continue;
-    if (bot.level < 12 && (s.kind === 'alpha_pentagon' || s.kind === 'octagon' || s.kind === 'heptagon')) {
+    if (
+      bot.level < 12 &&
+      (s.kind === 'alpha_pentagon' ||
+        s.kind === 'octagon' ||
+        s.kind === 'nonagon' ||
+        s.kind === 'decagon' ||
+        s.kind === 'hendecagon' ||
+        s.kind === 'dodecagon' ||
+        s.kind === 'tridecagon' ||
+        s.kind === 'heptagon')
+    ) {
       continue; // Don't waste 30s chipping an Alpha Pentagon at level 3
     }
     const efficiency = s.xpValue / Math.max(6, Math.sqrt(s.hp));

@@ -9,6 +9,7 @@ import {
 } from '../game/constants.ts';
 import { exportFullBackupJson, importFullBackupJson } from '../storage/saveSystem.ts';
 import type { GraphicsSettings, MapTheme, PlayerSaveData, ShapeSpawnPreset, UiTheme } from '../types/game.ts';
+import { MobileLayoutEditor } from './MobileLayoutEditor.tsx';
 
 interface SettingsModalProps {
   save: PlayerSaveData;
@@ -446,6 +447,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ save, onUpdateSave
                 <span className="font-semibold">Show Touch Controls on Desktop</span>
               </label>
             </div>
+
+            <MobileLayoutEditor
+              controls={ctrl}
+              onChange={(patch) =>
+                onUpdateSave((p) => ({
+                  ...p,
+                  controls: { ...p.controls, ...patch },
+                }))
+              }
+            />
           </div>
         )}
 
@@ -485,6 +496,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ save, onUpdateSave
                 }
                 className="w-full accent-sky-500"
               />
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+              <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                <div>
+                  <div className="font-bold text-sm">Show Teammate Names</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Display teammate names centered below their tanks in team modes.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={save.ui.showTeammateNames !== false}
+                  onChange={(e) =>
+                    onUpdateSave((p) => ({
+                      ...p,
+                      ui: { ...p.ui, showTeammateNames: e.target.checked },
+                    }))
+                  }
+                  className="w-5 h-5 accent-sky-500 shrink-0"
+                />
+              </label>
             </div>
 
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800">

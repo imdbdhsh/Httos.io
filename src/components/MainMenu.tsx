@@ -207,7 +207,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             <span aria-hidden="true">·</span>
             <span>Best Score: <strong className="font-mono text-sky-600 dark:text-sky-400">{save.stats.highScore.toLocaleString()}</strong></span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono text-slate-500 dark:text-slate-400">v{GAME_VERSION}</span>
+            <span className="font-mono text-slate-500 dark:text-slate-400">V{GAME_VERSION}</span>
           </p>
         </header>
 
@@ -218,7 +218,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         >
           <AlertTriangle className="w-4 h-4 sm:w-5 sm:h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <div>
-            <strong className="font-bold">Notice:</strong> Online lobbies are currently down and may never actually come online. You can still play offline or self-host a local server on your own device via <strong>Online</strong>.
+            <strong className="font-bold">Notice:</strong> Online lobbies are currently down and may never actually come online. Remove this warning if you&apos;re planning to host your own Httos.io website, and ignore the warning if there are already hosted servers that <strong>ARE</strong> online. You can still play offline or self-host a local server on your own device via <strong>Online</strong>.
           </div>
         </div>
 

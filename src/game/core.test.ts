@@ -76,8 +76,8 @@ function makeDummyTank(level = 1): TankEntity {
   };
 }
 
-test('All 35 requested tank classes (including Team Healer tree) exist and have barrels', () => {
-  assert.equal(ALL_TANK_LIST.length, 35);
+test('All stock tank classes (including Team Healer tree, Destroyer/Medic expansions, and T4/T5 Arras.io tiers) exist with valid graph links', () => {
+  assert.equal(ALL_TANK_LIST.length, 74);
   const required = [
     'tank', 'twin', 'triple_shot', 'triple_twin', 'twin_flank',
     'penta_shot', 'spread_shot', 'octo_tank', 'sniper', 'assassin',
@@ -86,11 +86,34 @@ test('All 35 requested tank classes (including Team Healer tree) exist and have 
     'streamliner', 'sprayer', 'destroyer', 'hybrid', 'annihilator',
     'skimmer', 'fighter', 'booster', 'tri_angle', 'battleship',
     'medic', 'field_surgeon', 'combat_medic', 'vitalizer', 'lifeweaver',
+    // New Destroyer & Medic evolutions
+    'twin_destroyer', 'shotgun', 'flank_destroyer', 'siege_mortar',
+    'sanctuary', 'triage', 'biomancer',
+    // Tier 4 (Lv 60)
+    'triplet', 'bent_double', 'helix', 'spreader', 'hexa_twin', 'auto_sprayer',
+    'predator', 'marksman', 'beeliner', 'deadeye', 'commander', 'inquisitor',
+    'maleficitor', 'spawner', 'carrier', 'conqueror', 'constructor_tank', 'rocketeer',
+    'falcon', 'phoenix',
+    // Tier 5 (Lv 75)
+    'pentaplet', 'omni_twin', 'cyclone', 'railgun', 'phantasm', 'dreadnought_bay',
+    'architect', 'bent_hybrid', 'obliterator', 'sidewinder', 'condor', 'comet',
   ];
   for (const id of required) {
     assert.ok(TANK_CLASSES[id], `Missing tank class: ${id}`);
     assert.ok(TANK_CLASSES[id].barrels.length > 0, `Tank ${id} has no barrels`);
   }
+  for (const cls of ALL_TANK_LIST) {
+    for (const pid of cls.parentIds) {
+      assert.ok(TANK_CLASSES[pid], `Tank ${cls.id} has dangling parentId: ${pid}`);
+    }
+    for (const cid of cls.upgradesTo) {
+      assert.ok(TANK_CLASSES[cid], `Tank ${cls.id} has dangling upgradesTo: ${cid}`);
+    }
+  }
+  const t4 = ALL_TANK_LIST.filter((t) => t.tier === 4);
+  const t5 = ALL_TANK_LIST.filter((t) => t.tier === 5);
+  assert.ok(t4.length >= 16 && t4.every((t) => t.unlockLevel === 60));
+  assert.ok(t5.length >= 10 && t5.every((t) => t.unlockLevel === 75));
 });
 
 test('SpatialHash finds overlapping entities and ignores distant ones', () => {
@@ -155,16 +178,31 @@ test('Custom tank validator rejects invalid inputs and sanitizes valid blueprint
   assert.equal(good.config?.barrels[0].projectileType, 'rocket');
 });
 
-test('All 15 arena shapes exist and darkenHexColor produces darker matching outlines', () => {
-  assert.equal(ALL_SHAPE_KINDS.length, 15);
+test('All 28 arena shapes (20 vanilla including 5 tiers above Octagon + 8 super-rare) exist and darkenHexColor produces darker matching outlines', () => {
+  assert.equal(ALL_SHAPE_KINDS.length, 28);
   const newShapes = [
     'egg', 'hexagon', 'heptagon', 'octagon',
+    'nonagon', 'decagon', 'hendecagon', 'dodecagon', 'tridecagon',
     'shiny_square', 'shiny_triangle', 'shiny_pentagon', 'sentry_crasher',
   ] as const;
   for (const kind of newShapes) {
     assert.ok(SHAPE_SPECS[kind], `Missing new shape: ${kind}`);
     assert.ok(SHAPE_SPECS[kind].hp > 0);
     assert.ok(SHAPE_SPECS[kind].xp > 0);
+  }
+
+  // Strictly escalating size, HP, XP, score, damage, and mass above Octagon
+  const ladder = ['octagon', 'nonagon', 'decagon', 'hendecagon', 'dodecagon', 'tridecagon'] as const;
+  for (let i = 1; i < ladder.length; i++) {
+    const prev = SHAPE_SPECS[ladder[i - 1]];
+    const curr = SHAPE_SPECS[ladder[i]];
+    assert.ok(curr.sides === prev.sides + 1, `${ladder[i]} should have ${prev.sides + 1} sides`);
+    assert.ok(curr.radius > prev.radius, `${ladder[i]} radius must exceed ${ladder[i - 1]}`);
+    assert.ok(curr.hp > prev.hp, `${ladder[i]} HP must exceed ${ladder[i - 1]}`);
+    assert.ok(curr.xp > prev.xp, `${ladder[i]} XP must exceed ${ladder[i - 1]}`);
+    assert.ok(curr.score > prev.score, `${ladder[i]} score must exceed ${ladder[i - 1]}`);
+    assert.ok(curr.damage > prev.damage, `${ladder[i]} damage must exceed ${ladder[i - 1]}`);
+    assert.ok(curr.mass > prev.mass, `${ladder[i]} mass must exceed ${ladder[i - 1]}`);
   }
 
   const squareOutline = darkenHexColor(SHAPE_SPECS.square.color, 0.22);
@@ -246,7 +284,7 @@ test('evolveTankClass preserves full HP when godMode or infiniteHp is enabled', 
   assert.equal(tank.hp, tank.maxHp);
 });
 
-test('Starting tank selection helpers include Medic and lock evolutions to the chosen tree', () => {
+test('Starting tank selection helpers include Medic & Destroyer and lock evolutions to the chosen tree', () => {
   const starters = getStartingTankOptions();
   const starterIds = starters.map((s) => s.id);
   assert.ok(starterIds.includes('twin'));
@@ -254,6 +292,7 @@ test('Starting tank selection helpers include Medic and lock evolutions to the c
   assert.ok(starterIds.includes('director'));
   assert.ok(starterIds.includes('tri_angle'));
   assert.ok(starterIds.includes('medic'));
+  assert.ok(starterIds.includes('destroyer'));
 
   assert.equal(isClassInStartingTree('medic', 'field_surgeon'), true);
   assert.equal(isClassInStartingTree('medic', 'combat_medic'), true);
@@ -261,9 +300,24 @@ test('Starting tank selection helpers include Medic and lock evolutions to the c
   assert.equal(isClassInStartingTree('medic', 'lifeweaver'), true);
   assert.equal(isClassInStartingTree('medic', 'overlord'), false);
 
+  const destroyerPreview = getEvolutionPreviewList('destroyer').map((t) => t.id);
+  assert.ok(destroyerPreview.includes('hybrid'));
+  assert.ok(destroyerPreview.includes('annihilator'));
+  assert.ok(destroyerPreview.includes('twin_destroyer'));
+  assert.ok(destroyerPreview.includes('shotgun'));
+  assert.ok(destroyerPreview.includes('flank_destroyer'));
+  assert.ok(destroyerPreview.includes('siege_mortar'));
+  assert.ok(destroyerPreview.includes('conqueror'));
+  assert.ok(destroyerPreview.includes('constructor_tank'));
+  assert.ok(destroyerPreview.includes('obliterator'));
+  assert.ok(destroyerPreview.includes('sidewinder'));
+
   const medicPreview = getEvolutionPreviewList('medic').map((t) => t.id);
   assert.ok(medicPreview.includes('combat_medic'));
   assert.ok(medicPreview.includes('lifeweaver'));
+  assert.ok(medicPreview.includes('sanctuary'));
+  assert.ok(medicPreview.includes('triage'));
+  assert.ok(medicPreview.includes('biomancer'));
 });
 
 test('Custom tank validator preserves all 12 expanded stats, healing bullets, and abilities', () => {

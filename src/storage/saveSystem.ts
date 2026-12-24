@@ -1,7 +1,37 @@
-import { DEFAULT_CONFIGURED_LEVEL_LIMIT, DEFAULT_SAVE_DATA, HARD_MAX_PLAYER_LEVEL } from '../game/constants.ts';
+import {
+  DEFAULT_CONFIGURED_LEVEL_LIMIT,
+  DEFAULT_MOBILE_LAYOUT,
+  DEFAULT_SAVE_DATA,
+  HARD_MAX_PLAYER_LEVEL,
+} from '../game/constants.ts';
 import { DEFAULT_PACK_ID, DEFAULT_PACK_NAME, createPack, sanitizePack } from '../game/packs.ts';
+import { validateAndSanitizeCustomShape, validateAndSanitizeShapeType } from '../game/shapes.ts';
 import { validateAndSanitizeTankConfig } from '../game/tanks.ts';
-import type { PlayerSaveData, TankClassConfig, TankPack } from '../types/game.ts';
+import type {
+  MobileControlElementId,
+  MobileControlLayout,
+  PlayerSaveData,
+  TankClassConfig,
+  TankPack,
+} from '../types/game.ts';
+
+export function sanitizeMobileLayout(raw: unknown): MobileControlLayout {
+  const keys = Object.keys(DEFAULT_MOBILE_LAYOUT) as MobileControlElementId[];
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const out = {} as MobileControlLayout;
+  for (const k of keys) {
+    const def = DEFAULT_MOBILE_LAYOUT[k];
+    const item = src[k] && typeof src[k] === 'object' ? (src[k] as Record<string, unknown>) : {};
+    const x = typeof item.x === 'number' && Number.isFinite(item.x) ? Math.max(4, Math.min(96, item.x)) : def.x;
+    const y = typeof item.y === 'number' && Number.isFinite(item.y) ? Math.max(4, Math.min(96, item.y)) : def.y;
+    const scale =
+      typeof item.scale === 'number' && Number.isFinite(item.scale)
+        ? Math.max(0.5, Math.min(1.8, Math.round(item.scale * 20) / 20))
+        : def.scale;
+    out[k] = { x, y, scale };
+  }
+  return out;
+}
 
 const LS_KEY = 'httos_io_save_v1';
 const LEGACY_LS_KEY = 'tank_io_unleashed_save_v1';
@@ -123,6 +153,7 @@ export function mergeSaveWithDefaults(raw: unknown): PlayerSaveData {
     sandboxConfiguredLevelLimit,
     sandboxLevelCapEnabled: obj.sandboxLevelCapEnabled !== false,
     sandboxInstantMax: Boolean(obj.sandboxInstantMax),
+    sandboxInfiniteLevels: Boolean(obj.sandboxInfiniteLevels),
     graphics: (() => {
       const mergedGfx = { ...DEFAULT_SAVE_DATA.graphics, ...(obj.graphics ?? {}) };
       const validFps = [0, 30, 45, 60, 90, 120, 144] as const;
@@ -140,7 +171,11 @@ export function mergeSaveWithDefaults(raw: unknown): PlayerSaveData {
         customResolutionHeight: Number.isFinite(ch) ? Math.max(200, Math.min(2160, Math.round(ch))) : 720,
       };
     })(),
-    controls: { ...DEFAULT_SAVE_DATA.controls, ...(obj.controls ?? {}) },
+    controls: {
+      ...DEFAULT_SAVE_DATA.controls,
+      ...(obj.controls ?? {}),
+      mobileLayout: sanitizeMobileLayout(obj.controls?.mobileLayout),
+    },
     audio: { ...DEFAULT_SAVE_DATA.audio, ...(obj.audio ?? {}) },
     ui: {
       ...DEFAULT_SAVE_DATA.ui,
@@ -158,6 +193,18 @@ export function mergeSaveWithDefaults(raw: unknown): PlayerSaveData {
       typeof obj.lastMatchLevel === 'number' && Number.isFinite(obj.lastMatchLevel)
         ? Math.max(1, Math.round(obj.lastMatchLevel))
         : 1,
+    customShapes: Array.isArray(obj.customShapes)
+      ? obj.customShapes
+          .map((s) => validateAndSanitizeCustomShape(s))
+          .filter((r) => r.valid && r.config)
+          .map((r) => r.config!)
+      : [],
+    customShapeTypes: Array.isArray(obj.customShapeTypes)
+      ? obj.customShapeTypes
+          .map((t) => validateAndSanitizeShapeType(t))
+          .filter((r) => r.valid && r.config)
+          .map((r) => r.config!)
+      : [],
   };
 }
 

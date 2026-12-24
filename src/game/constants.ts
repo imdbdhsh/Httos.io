@@ -3,15 +3,18 @@ import type {
   ControlSettings,
   GraphicsSettings,
   MapTheme,
+  MobileControlElementId,
+  MobileControlLayout,
   PlayerSaveData,
   ShapeKind,
   ShapeSpawnPreset,
   StatKey,
+  TankPowersConfig,
   TeamColorId,
   UiPreferences,
 } from '../types/game.ts';
 
-export const GAME_VERSION = '2.0.0';
+export const GAME_VERSION = '1.0';
 
 /**
  * Internal tunable physics constants.
@@ -257,10 +260,15 @@ export interface ShapeSpec {
   xp: number;
   score: number;
   color: string;
+  outlineColor?: string;
   spawnWeight: number;
   mass: number;
   isRare?: boolean;
   isShiny?: boolean;
+  isSuperRare?: boolean;
+  rarityOneIn?: number; // exact 1-in-N chance for super-rare shapes
+  description?: string;
+  behavior?: 'static' | 'drift' | 'chase' | 'regen' | 'burst_death' | 'phase';
 }
 
 export const SHAPE_SPECS: Record<ShapeKind, ShapeSpec> = {
@@ -372,6 +380,66 @@ export const SHAPE_SPECS: Record<ShapeKind, ShapeSpec> = {
     spawnWeight: 1.0,
     mass: 6.2,
   },
+  nonagon: {
+    name: 'Nonagon',
+    sides: 9,
+    radius: 82,
+    hp: 2500,
+    damage: 40,
+    xp: 3800,
+    score: 3600,
+    color: '#ec4899',
+    spawnWeight: 0.62,
+    mass: 8.2,
+  },
+  decagon: {
+    name: 'Decagon',
+    sides: 10,
+    radius: 100,
+    hp: 4300,
+    damage: 46,
+    xp: 7200,
+    score: 6900,
+    color: '#06b6d4',
+    spawnWeight: 0.38,
+    mass: 10.6,
+  },
+  hendecagon: {
+    name: 'Hendecagon',
+    sides: 11,
+    radius: 120,
+    hp: 7200,
+    damage: 54,
+    xp: 13500,
+    score: 13000,
+    color: '#f97316',
+    spawnWeight: 0.22,
+    mass: 13.4,
+  },
+  dodecagon: {
+    name: 'Dodecagon',
+    sides: 12,
+    radius: 142,
+    hp: 11800,
+    damage: 62,
+    xp: 25000,
+    score: 24000,
+    color: '#a855f7',
+    spawnWeight: 0.12,
+    mass: 16.8,
+  },
+  tridecagon: {
+    name: 'Tridecagon',
+    sides: 13,
+    radius: 166,
+    hp: 19000,
+    damage: 72,
+    xp: 46000,
+    score: 44500,
+    color: '#ef4444',
+    spawnWeight: 0.06,
+    mass: 20.8,
+  },
   crasher: {
     name: 'Crasher',
     sides: 3,
@@ -452,6 +520,151 @@ export const SHAPE_SPECS: Record<ShapeKind, ShapeSpec> = {
     mass: 1.4,
     isRare: true,
     isShiny: true,
+  },
+  // === 8 SUPER-RARE SHAPES (1 in 9,000 to 1 in 99,999) ===
+  astral_diamond: {
+    name: 'Diamond',
+    sides: 4,
+    radius: 60,
+    hp: 920,
+    damage: 18,
+    xp: 23000,
+    score: 23500,
+    color: '#38bdf8',
+    outlineColor: '#0284c7',
+    spawnWeight: 0,
+    mass: 3.6,
+    isRare: true,
+    isSuperRare: true,
+    rarityOneIn: 9500,
+    behavior: 'phase',
+    description: 'Massive starlit diamond that briefly phase-shifts when struck.',
+  },
+  void_prism: {
+    name: 'Void Hexagon',
+    sides: 6,
+    radius: 340,
+    hp: 8400,
+    damage: 26,
+    xp: 280000,
+    score: 288000,
+    color: '#1e1b4b',
+    outlineColor: '#a855f7',
+    spawnWeight: 0,
+    mass: 22.5,
+    isRare: true,
+    isSuperRare: true,
+    rarityOneIn: 14500,
+    behavior: 'regen',
+    description: 'Colossal obsidian hexagon that steadily regenerates hull integrity.',
+  },
+  solar_relic: {
+    name: 'Oranagon',
+    sides: 8,
+    radius: 74,
+    hp: 1900,
+    damage: 25,
+    xp: 52500,
+    score: 53500,
+    color: '#f59e0b',
+    outlineColor: '#fef08a',
+    spawnWeight: 0,
+    mass: 5.4,
+    isRare: true,
+    isSuperRare: true,
+    rarityOneIn: 21000,
+    behavior: 'regen',
+    description: 'Colossal golden octagon with counter-rotating solar halo rays.',
+  },
+  cobalt_obelisk: {
+    name: 'Spike',
+    sides: 4,
+    radius: 82,
+    hp: 2700,
+    damage: 32,
+    xp: 80000,
+    score: 81000,
+    color: '#2563eb',
+    outlineColor: '#93c5fd',
+    spawnWeight: 0,
+    mass: 6.8,
+    isRare: true,
+    isSuperRare: true,
+    rarityOneIn: 33000,
+    behavior: 'burst_death',
+    description: 'Armored blue spike monolith that fires defensive shards when shattered.',
+  },
+  crimson_nova: {
+    name: 'Nova',
+    sides: 10,
+    radius: 78,
+    hp: 3200,
+    damage: 38,
+    xp: 110000,
+    score: 112000,
+    color: '#e11d48',
+    outlineColor: '#fda4af',
+    spawnWeight: 0,
+    mass: 6.2,
+    isRare: true,
+    isSuperRare: true,
+    rarityOneIn: 48000,
+    behavior: 'burst_death',
+    description: 'Giant spiked crimson starburst that erupts into energy bolts on defeat.',
+  },
+  ether_lotus: {
+    name: 'Megagon',
+    sides: 6,
+    radius: 172,
+    hp: 3850,
+    damage: 30,
+    xp: 156000,
+    score: 159000,
+    color: '#2dd4bf',
+    outlineColor: '#0f766e',
+    spawnWeight: 0,
+    mass: 14.8,
+    isRare: true,
+    isSuperRare: true,
+    rarityOneIn: 64000,
+    behavior: 'drift',
+    description: 'Titanic crystalline megagon with layered rotating facets.',
+  },
+  quantum_cube: {
+    name: 'Purple Gem',
+    sides: 4,
+    radius: 90,
+    hp: 4600,
+    damage: 36,
+    xp: 218000,
+    score: 224000,
+    color: '#8b5cf6',
+    outlineColor: '#c4b5fd',
+    spawnWeight: 0,
+    mass: 8.2,
+    isRare: true,
+    isSuperRare: true,
+    rarityOneIn: 82000,
+    behavior: 'phase',
+    description: 'Enormous nested violet gem that blinks between dimensions.',
+  },
+  celestial_crown: {
+    name: 'Star',
+    sides: 5,
+    radius: 100,
+    hp: 5900,
+    damage: 44,
+    xp: 325000,
+    score: 332000,
+    color: '#fbbf24',
+    outlineColor: '#ffffff',
+    spawnWeight: 0,
+    mass: 9.6,
+    isRare: true,
+    isSuperRare: true,
+    rarityOneIn: 99500,
+    behavior: 'regen',
+    description: 'Titanic mythic star orbited by twin gilded satellites.',
   },
 };
 
@@ -581,6 +794,59 @@ export function createGraphicsPreset(preset: GraphicsSettings['preset']): Graphi
   };
 }
 
+export const DEFAULT_MOBILE_LAYOUT: MobileControlLayout = {
+  moveJoystick: { x: 14, y: 78, scale: 1 },
+  aimJoystick: { x: 86, y: 78, scale: 1 },
+  autoAltButtons: { x: 86, y: 58, scale: 1 },
+  abilityButtons: { x: 14, y: 56, scale: 1 },
+  statusHud: { x: 50, y: 92, scale: 1 },
+  utilityBar: { x: 86, y: 8, scale: 1 },
+};
+
+export const MOBILE_CONTROL_LABELS: Record<MobileControlElementId, string> = {
+  moveJoystick: 'Move Joystick',
+  aimJoystick: 'Aim / Fire Joystick',
+  autoAltButtons: 'Auto / Alt Buttons',
+  abilityButtons: 'Ability Buttons',
+  statusHud: 'Health & Score Bar',
+  utilityBar: 'Pause / Utility Bar',
+};
+
+export const DEFAULT_POWERS: Required<TankPowersConfig> = {
+  explodingBullets: {
+    enabled: false,
+    radius: 140,
+    damage: 45,
+    color: '#3b82f6',
+    triggerOn: 'hit',
+    friendlyFire: false,
+  },
+  poisonBullets: {
+    enabled: false,
+    dps: 14,
+    duration: 3.5,
+    color: '#84cc16',
+    stacks: false,
+  },
+  stealth: {
+    enabled: false,
+    delay: 0.8,
+    transparency: 0.85,
+    fadeSpeed: 1.2,
+    allowMoveWhileStealthed: true,
+    moveGraceDuration: 2.5,
+    breakOnFire: true,
+  },
+  healingBullets: {
+    enabled: false,
+    healAmount: 16,
+    scaleWithHealingPower: true,
+    color: '#22c55e',
+    pierceAllies: false,
+    canStillDamageEnemies: true,
+  },
+};
+
 export const DEFAULT_CONTROLS: ControlSettings = {
   moveUp: 'KeyW',
   moveDown: 'KeyS',
@@ -597,6 +863,7 @@ export const DEFAULT_CONTROLS: ControlSettings = {
   mobileHudOpacity: 0.82,
   mobileButtonScale: 1,
   forceMobileControls: false,
+  mobileLayout: DEFAULT_MOBILE_LAYOUT,
 };
 
 export const DEFAULT_AUDIO: AudioSettings = {

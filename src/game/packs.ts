@@ -2,19 +2,40 @@ import {
   DEFAULT_CONFIGURED_LEVEL_LIMIT,
   HARD_MAX_PLAYER_LEVEL,
   PROGRESSION_TIERS,
+  SHAPE_SPECS,
 } from './constants.ts';
+import {
+  BUILT_IN_SHAPE_TYPE_MAP,
+  getAllBaselineEditableShapes,
+  getAllBaselineShapeTypes,
+  validateAndSanitizeCustomShape,
+  validateAndSanitizeShapeType,
+  vanillaShapeToEditable,
+} from './shapes.ts';
 import { TANK_CLASSES, validateAndSanitizeTankConfig } from './tanks.ts';
 import type {
+  CustomShapeConfig,
+  GamePackContentToggles,
   LevelLimitState,
+  ShapeKind,
+  ShapeTypeConfig,
   TankClassConfig,
   TankPack,
   TankPackExportPayload,
 } from '../types/game.ts';
 
-export const PACK_FORMAT_VERSION = 2;
+export const PACK_FORMAT_VERSION = 3;
+export const GAME_PACK_FORMAT = 'httos-io-game-pack';
 export const DEFAULT_PACK_ID = 'pack_default';
-export const DEFAULT_PACK_NAME = 'My Custom Tanks';
+export const DEFAULT_PACK_NAME = 'My Custom Game Pack';
 export const PACK_STORAGE_LIMIT_BYTES = 4 * 1024 * 1024; // 4 MB budget indicator
+
+export const DEFAULT_CONTENT_TOGGLES: GamePackContentToggles = {
+  tanks: true,
+  shapes: true,
+  types: true,
+  upgrades: true,
+};
 
 function genId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -42,22 +63,73 @@ export function createPack(
   description = '',
   initialTanks: TankClassConfig[] = [],
   forcedId?: string,
+  options?: {
+    includeVanilla?: boolean;
+    initialShapes?: CustomShapeConfig[];
+    initialTypes?: ShapeTypeConfig[];
+    isGamePack?: boolean;
+  },
 ): TankPack {
   const now = Date.now();
   const id = forcedId || genId('pack');
-  const tanks = initialTanks.map((t) => ({ ...structuredClone(t), packId: id, isCustom: true }));
+  let tanks = initialTanks.map((t) => ({ ...structuredClone(t), packId: id, isCustom: true }));
+  let shapes: CustomShapeConfig[] = (options?.initialShapes ?? []).map((s) => ({ ...structuredClone(s), packId: id, isCustom: true }));
+  let types = options?.initialTypes ? options.initialTypes.map((ty) => structuredClone(ty)) : undefined;
+
+  if (options?.includeVanilla) {
+    // Auto-populate editable vanilla tanks and vanilla shapes (baseline stays protected)
+    const vanillaTanks = Object.values(TANK_CLASSES).map((vt) => ({
+      ...structuredClone(vt),
+      packId: id,
+      isCustom: true,
+      replacesStockId: vt.id,
+      id: `vanilla_${vt.id}`,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    const existingReplaces = new Set(tanks.map((t) => t.replacesStockId).filter(Boolean));
+    tanks = [...vanillaTanks.filter((vt) => !existingReplaces.has(vt.replacesStockId)), ...tanks];
+
+    const vanillaShapes = getAllBaselineEditableShapes(id);
+    const existingShapeReplaces = new Set(shapes.map((s) => s.replacesStockKind).filter(Boolean));
+    shapes = [...vanillaShapes.filter((vs) => !existingShapeReplaces.has(vs.replacesStockKind)), ...shapes];
+
+    if (!types || types.length === 0) {
+      types = getAllBaselineShapeTypes();
+    }
+  }
+
   const starterTankIds = tanks.filter((t) => t.isStarter).map((t) => t.id);
   return {
     id,
-    name: name.trim().slice(0, 48) || 'Untitled Pack',
+    name: name.trim().slice(0, 48) || 'Untitled Game Pack',
     description: description.trim().slice(0, 200),
     version: PACK_FORMAT_VERSION,
     tanks,
     starterTankIds,
+    shapes,
+    types: types ?? getAllBaselineShapeTypes(),
+    deletedStockTankIds: [],
+    deletedStockShapeIds: [],
+    deletedTypeIds: [],
+    contentEnabled: { ...DEFAULT_CONTENT_TOGGLES },
+    isGamePack: options?.isGamePack ?? true,
     createdAt: now,
     updatedAt: now,
     metadata: {},
   };
+}
+
+export function createGamePack(
+  name: string,
+  description = '',
+  includeVanillaOrOpts: boolean | { includeVanilla?: boolean } = true,
+): TankPack {
+  const includeVanilla =
+    typeof includeVanillaOrOpts === 'boolean'
+      ? includeVanillaOrOpts
+      : includeVanillaOrOpts.includeVanilla !== false;
+  return createPack(name, description, [], undefined, { includeVanilla, isGamePack: true });
 }
 
 export function renamePack(pack: TankPack, name: string, description?: string): TankPack {
@@ -99,6 +171,16 @@ export function duplicatePack(source: TankPack, newName?: string): TankPack {
     .map((sid) => idMap.get(sid))
     .filter((id): id is string => Boolean(id));
 
+  const shapes = (source.shapes ?? []).map((s) => ({
+    ...structuredClone(s),
+    id: s.isVanillaDerived && s.replacesStockKind ? `vanilla_${s.replacesStockKind}` : genId('shape'),
+    packId: newPackId,
+    createdAt: now,
+    updatedAt: now,
+  }));
+
+  const types = (source.types ?? getAllBaselineShapeTypes()).map((ty) => structuredClone(ty));
+
   return {
     id: newPackId,
     name: (newName ?? `${source.name} Copy`).trim().slice(0, 48),
@@ -106,6 +188,13 @@ export function duplicatePack(source: TankPack, newName?: string): TankPack {
     version: PACK_FORMAT_VERSION,
     tanks,
     starterTankIds,
+    shapes,
+    types,
+    deletedStockTankIds: [...(source.deletedStockTankIds ?? [])],
+    deletedStockShapeIds: [...(source.deletedStockShapeIds ?? [])],
+    deletedTypeIds: [...(source.deletedTypeIds ?? [])],
+    contentEnabled: { ...DEFAULT_CONTENT_TOGGLES, ...(source.contentEnabled ?? {}) },
+    isGamePack: true,
     createdAt: now,
     updatedAt: now,
     metadata: source.metadata ? structuredClone(source.metadata) : {},
@@ -184,6 +273,67 @@ export function sanitizePack(raw: unknown, fallbackName = 'Imported Pack'): Tank
     if (starterSet.has(t.id)) t.isStarter = true;
   }
 
+  // Sanitize shapes
+  const shapes: CustomShapeConfig[] = [];
+  const seenShapeIds = new Set<string>();
+  if (Array.isArray(obj.shapes)) {
+    for (const rs of obj.shapes.slice(0, 128)) {
+      const check = validateAndSanitizeCustomShape(rs);
+      if (!check.valid || !check.config) continue;
+      let sid = check.config.id;
+      if (seenShapeIds.has(sid)) sid = genId('shape');
+      seenShapeIds.add(sid);
+      shapes.push({ ...check.config, id: sid, packId: id, isCustom: true });
+    }
+  }
+
+  // Sanitize Shape Types
+  const types: ShapeTypeConfig[] = [];
+  const seenTypeIds = new Set<string>();
+  if (Array.isArray(obj.types)) {
+    for (const rty of obj.types.slice(0, 32)) {
+      const check = validateAndSanitizeShapeType(rty);
+      if (!check.valid || !check.config) continue;
+      if (seenTypeIds.has(check.config.id)) continue;
+      seenTypeIds.add(check.config.id);
+      types.push(check.config);
+    }
+  }
+
+  const deletedStockTankIds = Array.isArray(obj.deletedStockTankIds)
+    ? Array.from(new Set(obj.deletedStockTankIds.filter((s): s is string => typeof s === 'string' && Boolean(TANK_CLASSES[s]))))
+    : [];
+  const deletedStockShapeIds = Array.isArray(obj.deletedStockShapeIds)
+    ? Array.from(new Set(obj.deletedStockShapeIds.filter((s): s is string => typeof s === 'string' && Boolean(SHAPE_SPECS[s as ShapeKind]))))
+    : [];
+  const deletedTypeIds = Array.isArray(obj.deletedTypeIds)
+    ? Array.from(new Set(obj.deletedTypeIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.slice(0, 32))))
+    : [];
+
+  const rawContent = obj.contentEnabled && typeof obj.contentEnabled === 'object'
+    ? (obj.contentEnabled as Partial<GamePackContentToggles>)
+    : {};
+  const contentEnabled: GamePackContentToggles = {
+    tanks: rawContent.tanks !== false,
+    shapes: rawContent.shapes !== false,
+    types: rawContent.types !== false,
+    upgrades: rawContent.upgrades !== false,
+  };
+
+  // Strip any unexpected/sensitive metadata keys (never allow userId inside a Game Pack!)
+  const safeMetadata: Record<string, unknown> = {};
+  if (obj.metadata && typeof obj.metadata === 'object') {
+    for (const [k, v] of Object.entries(obj.metadata as Record<string, unknown>)) {
+      const low = k.toLowerCase();
+      if (low.includes('userid') || low.includes('user_id') || low.includes('cookie') || low.includes('secret') || low.includes('token')) {
+        continue;
+      }
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        safeMetadata[k.slice(0, 32)] = typeof v === 'string' ? v.slice(0, 200) : v;
+      }
+    }
+  }
+
   return {
     id,
     name,
@@ -191,29 +341,41 @@ export function sanitizePack(raw: unknown, fallbackName = 'Imported Pack'): Tank
     version: Math.max(PACK_FORMAT_VERSION, version),
     tanks,
     starterTankIds,
+    shapes,
+    types: types.length > 0 ? types : getAllBaselineShapeTypes(),
+    deletedStockTankIds,
+    deletedStockShapeIds,
+    deletedTypeIds,
+    contentEnabled,
+    isGamePack: obj.isGamePack !== false,
     createdAt: typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) ? obj.createdAt : now,
     updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : now,
-    metadata: obj.metadata && typeof obj.metadata === 'object' ? (obj.metadata as Record<string, unknown>) : {},
+    metadata: safeMetadata,
   };
 }
 
 export function exportPackJson(pack: TankPack): string {
+  // Never include any user/cookie/secret metadata in downloadable packs
+  const safePack: TankPack = {
+    ...pack,
+    version: PACK_FORMAT_VERSION,
+    isGamePack: true,
+    metadata: {},
+  };
   const payload: TankPackExportPayload = {
-    format: 'httos-io-pack',
+    format: GAME_PACK_FORMAT,
     version: PACK_FORMAT_VERSION,
     exportedAt: Date.now(),
-    pack: {
-      ...pack,
-      version: PACK_FORMAT_VERSION,
-    },
+    pack: safePack,
   };
   return JSON.stringify(payload, null, 2);
 }
 
 /**
- * Validates and imports a versioned pack JSON string.
- * Automatically resolves duplicate pack IDs and duplicate tank IDs against existing packs,
+ * Validates and imports a versioned Game Pack / legacy Tank Pack / Shape Pack JSON string.
+ * Automatically resolves duplicate pack IDs and duplicate tank/shape IDs against existing packs,
  * remapping every internal parent/upgrade/starter reference cleanly.
+ * Never executes arbitrary JavaScript or downloaded code.
  */
 export function importPackJson(
   jsonText: string,
@@ -232,11 +394,26 @@ export function importPackJson(
 
   const root = parsed as Record<string, unknown>;
   let rawPack: unknown = root;
-  if (root.format === 'httos-io-pack' && root.pack && typeof root.pack === 'object') {
+  if (
+    (root.format === 'httos-io-pack' || root.format === 'httos-io-game-pack') &&
+    root.pack &&
+    typeof root.pack === 'object'
+  ) {
     rawPack = root.pack;
+  } else if (root.format === 'httos-io-shape' && root.shape && typeof root.shape === 'object') {
+    const sh = root.shape as Record<string, unknown>;
+    rawPack = {
+      name: `${String(sh.name || 'Shape').slice(0, 32)} Pack`,
+      description: 'Imported from single shape blueprint.',
+      version: PACK_FORMAT_VERSION,
+      tanks: [],
+      starterTankIds: [],
+      shapes: [sh],
+      isGamePack: true,
+    };
   } else if (root.pack && typeof root.pack === 'object') {
     rawPack = root.pack;
-  } else if (Array.isArray(root.tanks)) {
+  } else if (Array.isArray(root.tanks) || Array.isArray(root.shapes) || Array.isArray(root.types)) {
     rawPack = root;
   } else if (typeof root.name === 'string' && Array.isArray(root.barrels)) {
     // Allow importing a single legacy tank JSON as a 1-tank pack
@@ -248,7 +425,7 @@ export function importPackJson(
       starterTankIds: [],
     };
   } else {
-    return { ok: false, error: 'Unrecognized pack format. Expected an Httos.io Tank Pack JSON file.' };
+    return { ok: false, error: 'Unrecognized pack format. Expected an Httos.io Game Pack or Tank Pack JSON file.' };
   }
 
   const sanitized = sanitizePack(rawPack);
@@ -788,3 +965,234 @@ export function buildTankRegistry(activeCustomTanks: TankClassConfig[] = []): Re
 
   return map;
 }
+
+// === UNIFIED GAME PACK CONTENT HELPERS (Shapes, Types, Vanilla Restore, Combine) ===
+
+export function addOrUpdateShapeInPack(pack: TankPack, shape: CustomShapeConfig): TankPack {
+  const nextShape: CustomShapeConfig = {
+    ...structuredClone(shape),
+    packId: pack.id,
+    isCustom: true,
+    updatedAt: Date.now(),
+  };
+  const existing = pack.shapes ?? [];
+  const exists = existing.some((s) => s.id === nextShape.id);
+  const shapes = exists
+    ? existing.map((s) => (s.id === nextShape.id ? nextShape : s))
+    : [...existing, nextShape];
+  const deletedStockShapeIds = nextShape.replacesStockKind
+    ? (pack.deletedStockShapeIds ?? []).filter((id) => id !== nextShape.replacesStockKind)
+    : (pack.deletedStockShapeIds ?? []);
+  return {
+    ...pack,
+    shapes,
+    deletedStockShapeIds,
+    isGamePack: true,
+    updatedAt: Date.now(),
+  };
+}
+
+export function deleteShapeFromPack(pack: TankPack, shapeId: string): TankPack {
+  const target = (pack.shapes ?? []).find((s) => s.id === shapeId);
+  const shapes = (pack.shapes ?? []).filter((s) => s.id !== shapeId);
+  const deletedStockShapeIds = new Set(pack.deletedStockShapeIds ?? []);
+  if (target?.replacesStockKind) {
+    deletedStockShapeIds.add(target.replacesStockKind);
+  }
+  return {
+    ...pack,
+    shapes,
+    deletedStockShapeIds: Array.from(deletedStockShapeIds),
+    isGamePack: true,
+    updatedAt: Date.now(),
+  };
+}
+
+export function addOrUpdateTypeInPack(pack: TankPack, typeCfg: ShapeTypeConfig): TankPack {
+  const existing = pack.types ?? getAllBaselineShapeTypes();
+  const exists = existing.some((t) => t.id === typeCfg.id);
+  const types = exists
+    ? existing.map((t) => (t.id === typeCfg.id ? structuredClone(typeCfg) : t))
+    : [...existing, structuredClone(typeCfg)];
+  return {
+    ...pack,
+    types,
+    deletedTypeIds: (pack.deletedTypeIds ?? []).filter((id) => id !== typeCfg.id),
+    isGamePack: true,
+    updatedAt: Date.now(),
+  };
+}
+
+export function deleteTypeFromPack(pack: TankPack, typeId: string): TankPack {
+  const types = (pack.types ?? getAllBaselineShapeTypes()).filter((t) => t.id !== typeId);
+  const deletedTypeIds = new Set(pack.deletedTypeIds ?? []);
+  if (BUILT_IN_SHAPE_TYPE_MAP[typeId]) deletedTypeIds.add(typeId);
+  return {
+    ...pack,
+    types,
+    deletedTypeIds: Array.from(deletedTypeIds),
+    isGamePack: true,
+    updatedAt: Date.now(),
+  };
+}
+
+export function restoreVanillaTankInPack(pack: TankPack, stockId: string): TankPack {
+  const stock = TANK_CLASSES[stockId];
+  if (!stock) return pack;
+  const now = Date.now();
+  const restored: TankClassConfig = {
+    ...structuredClone(stock),
+    id: `vanilla_${stockId}`,
+    packId: pack.id,
+    isCustom: true,
+    replacesStockId: stockId,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const filtered = pack.tanks.filter((t) => t.replacesStockId !== stockId && t.id !== restored.id);
+  return {
+    ...pack,
+    tanks: [restored, ...filtered],
+    deletedStockTankIds: (pack.deletedStockTankIds ?? []).filter((id) => id !== stockId),
+    updatedAt: now,
+  };
+}
+
+export function restoreVanillaShapeInPack(pack: TankPack, kind: ShapeKind): TankPack {
+  const restored = vanillaShapeToEditable(kind, pack.id);
+  const filtered = (pack.shapes ?? []).filter((s) => s.replacesStockKind !== kind && s.id !== restored.id);
+  return {
+    ...pack,
+    shapes: [restored, ...filtered],
+    deletedStockShapeIds: (pack.deletedStockShapeIds ?? []).filter((id) => id !== kind),
+    updatedAt: Date.now(),
+  };
+}
+
+export function restoreVanillaTypeInPack(pack: TankPack, typeId: string): TankPack {
+  const builtIn = BUILT_IN_SHAPE_TYPE_MAP[typeId];
+  if (!builtIn) return pack;
+  return addOrUpdateTypeInPack(pack, { ...structuredClone(builtIn), isVanillaDerived: true });
+}
+
+export function restoreAllVanillaInPack(pack: TankPack): TankPack {
+  const now = Date.now();
+  const customOnlyTanks = pack.tanks.filter((t) => !t.replacesStockId);
+  const vanillaTanks: TankClassConfig[] = Object.values(TANK_CLASSES).map((vt) => ({
+    ...structuredClone(vt),
+    id: `vanilla_${vt.id}`,
+    packId: pack.id,
+    isCustom: true,
+    replacesStockId: vt.id,
+    createdAt: now,
+    updatedAt: now,
+  }));
+  const customOnlyShapes = (pack.shapes ?? []).filter((s) => !s.replacesStockKind);
+  const vanillaShapes = getAllBaselineEditableShapes(pack.id);
+  const customOnlyTypes = (pack.types ?? []).filter((t) => !BUILT_IN_SHAPE_TYPE_MAP[t.id]);
+  const vanillaTypes = getAllBaselineShapeTypes();
+
+  return {
+    ...pack,
+    tanks: [...vanillaTanks, ...customOnlyTanks],
+    shapes: [...vanillaShapes, ...customOnlyShapes],
+    types: [...vanillaTypes, ...customOnlyTypes],
+    deletedStockTankIds: [],
+    deletedStockShapeIds: [],
+    deletedTypeIds: [],
+    updatedAt: now,
+  };
+}
+
+/**
+ * Combines multiple Game Packs / Tank Packs / Shape Packs into a single new Game Pack
+ * with automatic ID collision remapping across tanks, upgrade links, and shapes.
+ */
+export function combineGamePacks(sources: TankPack[], name: string, description = ''): TankPack {
+  const now = Date.now();
+  const newPackId = genId('pack');
+  const seenTankIds = new Set<string>(Object.keys(TANK_CLASSES));
+  const seenShapeIds = new Set<string>();
+  const combinedTanks: TankClassConfig[] = [];
+  const combinedStarters: string[] = [];
+  const combinedShapes: CustomShapeConfig[] = [];
+  const typesMap = new Map<string, ShapeTypeConfig>();
+
+  for (const bt of getAllBaselineShapeTypes()) {
+    typesMap.set(bt.id, bt);
+  }
+
+  for (const src of sources) {
+    const idMap = new Map<string, string>();
+    for (const t of src.tanks) {
+      let nextId = t.id;
+      if (seenTankIds.has(nextId)) {
+        nextId = genId('custom');
+        idMap.set(t.id, nextId);
+      }
+      seenTankIds.add(nextId);
+    }
+    for (const t of src.tanks) {
+      const cloned = structuredClone(t);
+      const nextId = idMap.get(t.id) ?? t.id;
+      combinedTanks.push({
+        ...cloned,
+        id: nextId,
+        packId: newPackId,
+        parentIds: cloned.parentIds.map((pid) => idMap.get(pid) ?? pid),
+        upgradesTo: cloned.upgradesTo.map((cid) => idMap.get(cid) ?? cid),
+      });
+    }
+    for (const sid of src.starterTankIds) {
+      const mapped = idMap.get(sid) ?? sid;
+      if (!combinedStarters.includes(mapped)) combinedStarters.push(mapped);
+    }
+    for (const sh of src.shapes ?? []) {
+      let nextSid = sh.id;
+      if (seenShapeIds.has(nextSid)) nextSid = genId('shape');
+      seenShapeIds.add(nextSid);
+      combinedShapes.push({ ...structuredClone(sh), id: nextSid, packId: newPackId });
+    }
+    for (const ty of src.types ?? []) {
+      typesMap.set(ty.id, structuredClone(ty));
+    }
+  }
+
+  return {
+    id: newPackId,
+    name: name.trim().slice(0, 48) || 'Combined Game Pack',
+    description: description.trim().slice(0, 200) || `Combined from ${sources.length} packs.`,
+    version: PACK_FORMAT_VERSION,
+    tanks: combinedTanks,
+    starterTankIds: combinedStarters,
+    shapes: combinedShapes,
+    types: Array.from(typesMap.values()),
+    deletedStockTankIds: [],
+    deletedStockShapeIds: [],
+    deletedTypeIds: [],
+    contentEnabled: { ...DEFAULT_CONTENT_TOGGLES },
+    isGamePack: true,
+    createdAt: now,
+    updatedAt: now,
+    metadata: {},
+  };
+}
+
+export function computeGamePackSummary(pack: TankPack | null | undefined): {
+  tankCount: number;
+  shapeCount: number;
+  typeCount: number;
+  hasCustomContent: boolean;
+} {
+  if (!pack) return { tankCount: 0, shapeCount: 0, typeCount: 0, hasCustomContent: false };
+  const tankCount = pack.tanks.length;
+  const shapeCount = pack.shapes?.length ?? 0;
+  const typeCount = pack.types?.length ?? 0;
+  return {
+    tankCount,
+    shapeCount,
+    typeCount,
+    hasCustomContent: tankCount > 0 || shapeCount > 0 || typeCount > 0,
+  };
+}
+

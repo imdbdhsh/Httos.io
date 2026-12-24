@@ -15,6 +15,9 @@ import type {
   Particle,
   ProjectileEntity,
   ShapeEntity,
+  ShapeKind,
+  ShapeLayer,
+  ShapeNode,
   TankClassConfig,
   TankEntity,
   TankTextDecoration,
@@ -97,13 +100,496 @@ function drawStar(ctx: CanvasRenderingContext2D, x: number, y: number, radius: n
   ctx.closePath();
 }
 
+function drawCustomNodesPath(
+  ctx: CanvasRenderingContext2D,
+  nodes: ShapeNode[],
+  x: number,
+  y: number,
+  radius: number,
+  angle: number,
+): void {
+  if (nodes.length < 3) {
+    drawPolygon(ctx, x, y, radius, 4, angle);
+    return;
+  }
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  ctx.beginPath();
+  for (let i = 0; i < nodes.length; i++) {
+    const nx = nodes[i].x * radius;
+    const ny = nodes[i].y * radius;
+    const px = x + nx * cos - ny * sin;
+    const py = y + nx * sin + ny * cos;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function drawShapeLayer(
+  ctx: CanvasRenderingContext2D,
+  layer: ShapeLayer,
+  baseX: number,
+  baseY: number,
+  baseRadius: number,
+  baseAngle: number,
+): void {
+  if (!layer.visible || layer.opacity <= 0) return;
+  const r = baseRadius * layer.scale;
+  const cos = Math.cos(baseAngle);
+  const sin = Math.sin(baseAngle);
+  const ox = layer.offsetX * baseRadius;
+  const oy = layer.offsetY * baseRadius;
+  const lx = baseX + ox * cos - oy * sin;
+  const ly = baseY + ox * sin + oy * cos;
+  const a = baseAngle + layer.rotation;
+
+  ctx.save();
+  ctx.globalAlpha *= layer.opacity;
+  ctx.fillStyle = layer.color;
+  ctx.strokeStyle = layer.outlineColor || darkenHexColor(layer.color, 0.25);
+  ctx.lineWidth = layer.outlineWidth;
+  ctx.lineJoin = 'round';
+
+  if (layer.primitive === 'circle') {
+    ctx.beginPath();
+    ctx.arc(lx, ly, r, 0, Math.PI * 2);
+    ctx.fill();
+    if (layer.outlineWidth > 0) ctx.stroke();
+  } else if (layer.primitive === 'ring') {
+    ctx.beginPath();
+    ctx.arc(lx, ly, r, 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(2, layer.outlineWidth || 3);
+    ctx.strokeStyle = layer.color;
+    ctx.stroke();
+  } else if (layer.primitive === 'rect') {
+    ctx.translate(lx, ly);
+    ctx.rotate(a);
+    ctx.beginPath();
+    ctx.rect(-r, -r * 0.6, r * 2, r * 1.2);
+    ctx.fill();
+    if (layer.outlineWidth > 0) ctx.stroke();
+  } else if (layer.primitive === 'star') {
+    drawStar(ctx, lx, ly, r, Math.max(4, layer.sides ?? 5), a);
+    ctx.fill();
+    if (layer.outlineWidth > 0) ctx.stroke();
+  } else if (layer.primitive === 'diamond') {
+    ctx.beginPath();
+    const dcos = Math.cos(a);
+    const dsin = Math.sin(a);
+    const pts = [
+      { x: 0, y: -r * 1.2 },
+      { x: r * 0.78, y: 0 },
+      { x: 0, y: r * 1.2 },
+      { x: -r * 0.78, y: 0 },
+    ];
+    pts.forEach((p, idx) => {
+      const px = lx + p.x * dcos - p.y * dsin;
+      const py = ly + p.x * dsin + p.y * dcos;
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.fill();
+    if (layer.outlineWidth > 0) ctx.stroke();
+  } else if (layer.primitive === 'custom_nodes' && layer.nodes && layer.nodes.length >= 3) {
+    drawCustomNodesPath(ctx, layer.nodes, lx, ly, r, a);
+    ctx.fill();
+    if (layer.outlineWidth > 0) ctx.stroke();
+  } else {
+    drawPolygon(ctx, lx, ly, r, Math.max(3, layer.sides ?? 4), a);
+    ctx.fill();
+    if (layer.outlineWidth > 0) ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function getRainbowColor(simTime: number, offset = 0): string {
+  const hue = (simTime * 110 + offset) % 360;
+  return `hsl(${Math.round(hue)}, 92%, 62%)`;
+}
+
 function drawShapePath(ctx: CanvasRenderingContext2D, s: ShapeEntity, x: number, y: number, angle: number): void {
+  if (s.nodes && s.nodes.length >= 3) {
+    drawCustomNodesPath(ctx, s.nodes, x, y, s.radius, angle);
+    return;
+  }
   if (s.kind === 'egg') {
     ctx.beginPath();
     ctx.ellipse(x, y, s.radius * 0.84, s.radius * 1.14, angle, 0, Math.PI * 2);
     return;
   }
+  if (s.kind === 'astral_diamond' || s.kind === 'cobalt_obelisk') {
+    const stretch = s.kind === 'cobalt_obelisk' ? 1.38 : 1.24;
+    const widthScale = s.kind === 'cobalt_obelisk' ? 0.62 : 0.82;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const pts = [
+      { x: 0, y: -s.radius * stretch },
+      { x: s.radius * widthScale, y: 0 },
+      { x: 0, y: s.radius * stretch },
+      { x: -s.radius * widthScale, y: 0 },
+    ];
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const px = x + p.x * cos - p.y * sin;
+      const py = y + p.x * sin + p.y * cos;
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    return;
+  }
+  if (s.kind === 'crimson_nova') {
+    drawStar(ctx, x, y, s.radius, 8, angle);
+    return;
+  }
+  if (s.kind === 'celestial_crown') {
+    drawStar(ctx, x, y, s.radius, 5, angle - Math.PI / 2);
+    return;
+  }
   drawPolygon(ctx, x, y, s.radius, s.sides, angle);
+}
+
+/**
+ * Reusable preview renderer for the Shape Collection codex & Shape Editor thumbnail.
+ */
+export function drawShapePreview(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  shape: Partial<ShapeEntity> & { kind: ShapeKind; radius: number; sides: number; color: string },
+  simTime = 0,
+): void {
+  ctx.clearRect(0, 0, width, height);
+  const cx = width / 2;
+  const cy = height / 2;
+  const maxR = Math.min(width, height) * 0.34;
+  const drawR = Math.min(maxR, Math.max(10, shape.radius));
+  const entity: ShapeEntity = {
+    id: 'preview',
+    x: cx,
+    y: cy,
+    vx: 0,
+    vy: 0,
+    angle: shape.angle ?? simTime * 0.45,
+    angularVel: 0,
+    hp: 100,
+    maxHp: 100,
+    damage: 0,
+    xpValue: 0,
+    scoreValue: 0,
+    hitFlash: 0,
+    ...shape,
+    radius: drawR,
+  };
+  drawSingleShapeEntity(ctx, entity, cx, cy, entity.angle, simTime, false, true);
+}
+
+function drawSingleShapeEntity(
+  ctx: CanvasRenderingContext2D,
+  s: ShapeEntity,
+  px: number,
+  py: number,
+  drawAngle: number,
+  simTime: number,
+  lowDetailMode: boolean,
+  isPreview = false,
+): void {
+  const isCrasher = s.kind === 'crasher' || s.kind === 'sentry_crasher';
+  // Crashers always keep their exact texture regardless of low-detail or other graphics settings
+  const effectiveLowDetail = isCrasher ? false : lowDetailMode;
+
+  const isRainbow = s.shapeTypeEffect === 'rainbow_cycle' || s.shapeTypeId === 'rainbow';
+  const isLegendary = s.shapeTypeEffect === 'legendary_aura' || s.shapeTypeId === 'legendary';
+  const isShinyEffect =
+    s.shapeTypeEffect === 'shiny_pulse' ||
+    s.kind === 'shiny_square' ||
+    s.kind === 'shiny_triangle' ||
+    s.kind === 'shiny_pentagon';
+  const isLegendaryEgg = isLegendary && s.kind === 'egg';
+
+  const fillCol =
+    s.hitFlash > 0 && !effectiveLowDetail
+      ? '#ffffff'
+      : isRainbow
+      ? getRainbowColor(simTime, px * 0.3)
+      : isLegendaryEgg
+      ? '#000000'
+      : s.color;
+
+  const outlineCol =
+    isRainbow
+      ? '#ffffff'
+      : isLegendaryEgg
+      ? '#334155'
+      : isLegendary
+      ? '#cbd5e1'
+      : s.outlineColor || darkenHexColor(s.color, 0.22);
+  const strokeW = s.outlineWidth !== undefined ? s.outlineWidth : effectiveLowDetail ? 1.5 : Math.max(2, Math.min(6, s.radius * 0.14));
+
+  ctx.save();
+  if (s.opacity !== undefined && s.opacity < 1) {
+    ctx.globalAlpha = Math.max(0.05, Math.min(1, s.opacity));
+  }
+
+  // Back visual layers (zIndex < 0)
+  if (s.layers && s.layers.length > 0 && !effectiveLowDetail) {
+    const backs = s.layers.filter((l) => l.visible && l.zIndex < 0).sort((a, b) => a.zIndex - b.zIndex);
+    for (const l of backs) drawShapeLayer(ctx, l, px, py, s.radius, drawAngle);
+  }
+
+  // Type aura ring (Legendary / Rainbow)
+  if (!lowDetailMode && (isRainbow || isLegendary)) {
+    ctx.save();
+    const pulse = 0.55 + 0.45 * Math.sin(simTime * (isRainbow ? 7 : 3.5) + px * 0.02);
+    ctx.strokeStyle = isRainbow ? getRainbowColor(simTime, 180) : isLegendaryEgg ? '#475569' : '#e2e8f0';
+    ctx.lineWidth = isRainbow ? 3.5 : 2.5;
+    ctx.globalAlpha = 0.5 * pulse;
+    ctx.beginPath();
+    ctx.arc(px, py, s.radius + 7 + pulse * 3, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Sentry crasher front cannon
+  if (s.kind === 'sentry_crasher') {
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(drawAngle);
+    ctx.fillStyle = '#94a3b8';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = Math.max(1.8, strokeW * 0.75);
+    ctx.lineJoin = 'round';
+    ctx.fillRect(s.radius * 0.2, -s.radius * 0.28, s.radius * 0.92, s.radius * 0.56);
+    ctx.strokeRect(s.radius * 0.2, -s.radius * 0.28, s.radius * 0.92, s.radius * 0.56);
+    ctx.restore();
+  }
+
+  ctx.fillStyle = fillCol;
+  ctx.strokeStyle = outlineCol;
+  ctx.lineWidth = strokeW;
+  ctx.lineJoin = 'round';
+  drawShapePath(ctx, s, px, py, drawAngle);
+  ctx.fill();
+  if (strokeW > 0) ctx.stroke();
+
+  // Front visual layers (zIndex >= 0)
+  if (s.layers && s.layers.length > 0 && !lowDetailMode) {
+    const fronts = s.layers.filter((l) => l.visible && l.zIndex >= 0).sort((a, b) => a.zIndex - b.zIndex);
+    for (const l of fronts) drawShapeLayer(ctx, l, px, py, s.radius, drawAngle);
+  }
+
+  // Inner geometric details for vanilla & the 8 super-rare shapes
+  if ((s.hitFlash <= 0 || isPreview) && !lowDetailMode) {
+    if (s.kind === 'beta_pentagon') {
+      // Visual-only mini rotated pentagon clones inside Beta Pentagon (2 clones)
+      ctx.save();
+      const miniStroke = Math.max(1.2, strokeW * 0.45);
+      ctx.lineWidth = miniStroke;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = outlineCol;
+      ctx.fillStyle = fillCol;
+
+      ctx.globalAlpha = 0.55;
+      drawPolygon(ctx, px, py, s.radius * 0.56, 5, -drawAngle * 1.15 + Math.PI / 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.8;
+      drawPolygon(ctx, px, py, s.radius * 0.28, 5, drawAngle * 1.7 + Math.PI / 2.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    } else if (s.kind === 'alpha_pentagon') {
+      // Visual-only mini rotated pentagon clones inside Alpha Pentagon (5 clones: 4 orbital + 1 center)
+      ctx.save();
+      const miniStroke = Math.max(1.2, strokeW * 0.42);
+      ctx.lineWidth = miniStroke;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = outlineCol;
+      ctx.fillStyle = fillCol;
+
+      ctx.globalAlpha = 0.35;
+      drawPolygon(ctx, px, py, s.radius * 0.72, 5, -drawAngle * 0.75 + Math.PI / 5);
+      ctx.stroke();
+
+      const orbitDist = s.radius * 0.46;
+      const miniR = s.radius * 0.21;
+      ctx.globalAlpha = 0.7;
+      for (let i = 0; i < 4; i++) {
+        const oa = -drawAngle * 0.8 + (i * Math.PI) / 2;
+        const ox = px + Math.cos(oa) * orbitDist;
+        const oy = py + Math.sin(oa) * orbitDist;
+        drawPolygon(ctx, ox, oy, miniR, 5, drawAngle * 1.6 + i * 0.75);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      ctx.globalAlpha = 0.88;
+      drawPolygon(ctx, px, py, s.radius * 0.25, 5, -drawAngle * 1.9 + Math.PI / 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    } else if (s.kind === 'hexagon' || s.kind === 'heptagon' || s.kind === 'octagon') {
+      ctx.save();
+      ctx.strokeStyle = outlineCol;
+      ctx.globalAlpha = 0.26;
+      ctx.lineWidth = Math.max(1.5, strokeW * 0.55);
+      drawPolygon(ctx, px, py, s.radius * 0.56, s.sides, -drawAngle * 0.5);
+      ctx.stroke();
+      ctx.restore();
+    } else if (
+      s.kind === 'nonagon' ||
+      s.kind === 'decagon' ||
+      s.kind === 'hendecagon' ||
+      s.kind === 'dodecagon' ||
+      s.kind === 'tridecagon'
+    ) {
+      ctx.save();
+      ctx.strokeStyle = outlineCol;
+      ctx.lineWidth = Math.max(1.8, strokeW * 0.52);
+      ctx.globalAlpha = 0.34;
+      drawPolygon(ctx, px, py, s.radius * 0.68, s.sides, -drawAngle * 0.65);
+      ctx.stroke();
+      if (s.sides >= 11) {
+        ctx.globalAlpha = 0.45;
+        ctx.fillStyle = outlineCol;
+        drawPolygon(ctx, px, py, s.radius * 0.44, s.sides, drawAngle * 1.15);
+        ctx.stroke();
+      }
+      if (s.sides >= 10) {
+        ctx.globalAlpha = 0.55;
+        ctx.fillStyle = '#ffffff';
+        drawPolygon(ctx, px, py, s.radius * (s.sides >= 13 ? 0.24 : 0.18), s.sides, -drawAngle * 1.5);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (s.kind === 'astral_diamond') {
+      ctx.save();
+      ctx.fillStyle = '#e0f2fe';
+      ctx.globalAlpha = 0.72;
+      drawStar(ctx, px, py, s.radius * 0.44, 4, -drawAngle);
+      ctx.fill();
+      ctx.restore();
+    } else if (s.kind === 'void_prism') {
+      ctx.save();
+      const pulse = 0.7 + 0.3 * Math.sin(simTime * 4);
+      ctx.fillStyle = '#c084fc';
+      ctx.globalAlpha = 0.65 * pulse;
+      drawPolygon(ctx, px, py, s.radius * 0.45, 3, -drawAngle * 1.4);
+      ctx.fill();
+      ctx.restore();
+    } else if (s.kind === 'solar_relic') {
+      ctx.save();
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 2.4;
+      ctx.globalAlpha = 0.85;
+      drawStar(ctx, px, py, s.radius * 0.62, 8, -drawAngle * 0.8);
+      ctx.stroke();
+      ctx.fillStyle = '#fffbeb';
+      ctx.beginPath();
+      ctx.arc(px, py, s.radius * 0.24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (s.kind === 'cobalt_obelisk') {
+      ctx.save();
+      ctx.strokeStyle = '#dbeafe';
+      ctx.lineWidth = 2;
+      ctx.globalAlpha = 0.75;
+      for (const sc of [0.68, 0.38]) {
+        const cos = Math.cos(drawAngle);
+        const sin = Math.sin(drawAngle);
+        const pts = [
+          { x: 0, y: -s.radius * 1.38 * sc },
+          { x: s.radius * 0.62 * sc, y: 0 },
+          { x: 0, y: s.radius * 1.38 * sc },
+          { x: -s.radius * 0.62 * sc, y: 0 },
+        ];
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const lx = px + p.x * cos - p.y * sin;
+          const ly = py + p.x * sin + p.y * cos;
+          if (idx === 0) ctx.moveTo(lx, ly);
+          else ctx.lineTo(lx, ly);
+        });
+        ctx.closePath();
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (s.kind === 'crimson_nova') {
+      ctx.save();
+      ctx.fillStyle = '#ffe4e6';
+      ctx.globalAlpha = 0.82;
+      drawPolygon(ctx, px, py, s.radius * 0.34, 6, -drawAngle * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (s.kind === 'ether_lotus') {
+      ctx.save();
+      ctx.fillStyle = '#99f6e4';
+      ctx.globalAlpha = 0.68;
+      drawPolygon(ctx, px, py, s.radius * 0.64, 6, -drawAngle + Math.PI / 6);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.globalAlpha = 0.72;
+      drawStar(ctx, px, py, s.radius * 0.34, 6, drawAngle * 1.5);
+      ctx.fill();
+      ctx.restore();
+    } else if (s.kind === 'quantum_cube') {
+      ctx.save();
+      ctx.strokeStyle = '#f5f3ff';
+      ctx.lineWidth = 2.2;
+      drawPolygon(ctx, px, py, s.radius * 0.62, 4, drawAngle + Math.PI / 4);
+      ctx.stroke();
+      ctx.fillStyle = '#ddd6fe';
+      ctx.globalAlpha = 0.75;
+      drawPolygon(ctx, px, py, s.radius * 0.3, 4, -drawAngle * 1.8);
+      ctx.fill();
+      ctx.restore();
+    } else if (s.kind === 'celestial_crown') {
+      ctx.save();
+      ctx.fillStyle = '#ffffff';
+      ctx.globalAlpha = 0.85;
+      drawPolygon(ctx, px, py, s.radius * 0.34, 5, -drawAngle);
+      ctx.fill();
+      for (let i = 0; i < 3; i++) {
+        const oa = simTime * 2.2 + (i * Math.PI * 2) / 3;
+        const ox = px + Math.cos(oa) * (s.radius * 0.92);
+        const oy = py + Math.sin(oa) * (s.radius * 0.92);
+        ctx.fillStyle = '#fde68a';
+        ctx.beginPath();
+        ctx.arc(ox, oy, Math.max(3, s.radius * 0.12), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (isShinyEffect) {
+      ctx.save();
+      const pulse = 0.68 + 0.32 * Math.sin(simTime * 6 + px * 0.05);
+      ctx.fillStyle = '#ffffff';
+      ctx.globalAlpha = 0.55 * pulse;
+      drawPolygon(ctx, px, py, s.radius * 0.38, s.sides, drawAngle + Math.PI / s.sides);
+      ctx.fill();
+      ctx.restore();
+    } else if (s.kind === 'egg' && !isLegendaryEgg) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+      ctx.beginPath();
+      ctx.arc(px - s.radius * 0.22, py - s.radius * 0.3, s.radius * 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (s.shapeTypeEffect === 'sparkle' || s.shapeTypeEffect === 'ring') {
+      ctx.save();
+      ctx.strokeStyle = '#ffffff';
+      ctx.globalAlpha = 0.6;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(px, py, s.radius + 5, simTime * 2, simTime * 2 + Math.PI * 1.4);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  ctx.restore();
 }
 
 export function drawTankBodyShape(
@@ -178,6 +664,7 @@ export function drawBarrel(
   scale: number,
   tankAngle: number,
   autoAngle?: number,
+  fallbackOutlineColor?: string,
 ): void {
   const angle = barrel.isAutoTurret || barrel.shape === 'auto_turret' ? (autoAngle ?? tankAngle) : tankAngle + barrel.angleOffset;
   ctx.save();
@@ -190,7 +677,7 @@ export function drawBarrel(
   const hw = w / 2;
 
   ctx.fillStyle = barrel.color || '#94a3b8';
-  ctx.strokeStyle = '#334155';
+  ctx.strokeStyle = barrel.outlineColor || fallbackOutlineColor || '#334155';
   ctx.lineWidth = Math.max(1.5, 2.5 * scale);
   ctx.lineJoin = 'round';
 
@@ -419,7 +906,7 @@ export function drawTankTextDecorations(
   ctx.textBaseline = 'middle';
   for (const td of decorations) {
     if (td.visible === false || !td.char) continue;
-    const ch = Array.from(td.char)[0] || '';
+    const ch = td.char.trim().slice(0, 16);
     if (!ch) continue;
     const fontSize = Math.max(6, (td.size || 18) * scale);
     ctx.save();
@@ -465,7 +952,7 @@ export function drawTankPreview(
 
   for (const barrel of tankClass.barrels) {
     if (barrel.visible === false || (barrel.groupId && hiddenGroups.has(barrel.groupId))) continue;
-    drawBarrel(ctx, barrel, scale, angle);
+    drawBarrel(ctx, barrel, scale, angle, undefined, tankClass.outlineColor);
     if (selectedBarrelId && barrel.id === selectedBarrelId) {
       ctx.save();
       ctx.rotate(angle + barrel.angleOffset);
@@ -485,7 +972,7 @@ export function drawTankPreview(
   if (tankClass.bodyVisible !== false) {
     const col = TEAM_COLORS[teamColor];
     ctx.fillStyle = tankClass.color || col.fill;
-    ctx.strokeStyle = col.stroke;
+    ctx.strokeStyle = tankClass.outlineColor || col.stroke;
     ctx.lineWidth = Math.max(2, 3 * scale);
     ctx.lineJoin = 'round';
     drawTankBodyShape(ctx, tankClass.bodyShape, 0, 0, tankClass.bodySize * scale, angle);
@@ -495,7 +982,7 @@ export function drawTankPreview(
 
   if (tankClass.bodyVisible !== false && tankClass.isHealer) {
     const col = TEAM_COLORS[teamColor];
-    drawMedicPlusIcon(ctx, tankClass.bodySize * scale, col.fill, col.stroke);
+    drawMedicPlusIcon(ctx, tankClass.bodySize * scale, col.fill, tankClass.outlineColor || col.stroke);
   }
 
   for (const part of sortedParts) {
@@ -645,72 +1132,51 @@ export function renderGameWorld(
     ctx.restore();
   }
 
-  // Shapes (with darkened matching outlines + Arras-inspired interior details)
+  // Shapes (vanilla + 8 super-rare + custom node/layer shapes + universal Types)
   for (let i = 0; i < world.shapes.length; i++) {
     const s = world.shapes[i];
     const pose = getInterpolatedPose(s, alpha);
-    if (pose.x + s.radius < minVisX || pose.x - s.radius > maxVisX || pose.y + s.radius < minVisY || pose.y - s.radius > maxVisY) {
+    const cullR = s.radius + 36;
+    if (pose.x + cullR < minVisX || pose.x - cullR > maxVisX || pose.y + cullR < minVisY || pose.y - cullR > maxVisY) {
       continue;
     }
-    const drawAngle = gfx.shapeAnimations && !gfx.lowDetailMode ? pose.angle : 0;
-    const outlineColor = darkenHexColor(s.color, 0.22);
-    const strokeW = gfx.lowDetailMode ? 1.5 : Math.max(2, Math.min(6, s.radius * 0.14));
+    const isCrasher = s.kind === 'crasher' || s.kind === 'sentry_crasher';
+    // Crashers always visually rotate and keep exact texture regardless of graphics settings
+    const drawAngle = isCrasher
+      ? pose.angle
+      : gfx.shapeAnimations && !gfx.lowDetailMode
+      ? pose.angle
+      : 0;
 
-    if (gfx.shadows && !gfx.lowMemoryMode && !gfx.lowDetailMode) {
+    if (!isCrasher && gfx.shadows && !gfx.lowMemoryMode && !gfx.lowDetailMode) {
       ctx.fillStyle = 'rgba(2, 6, 23, 0.2)';
       drawShapePath(ctx, s, pose.x + 3, pose.y + 4, drawAngle);
       ctx.fill();
     }
 
-    // Sentry crasher front cannon
-    if (s.kind === 'sentry_crasher') {
+    const shapeLevel = s.level ?? 1;
+    if (shapeLevel > 1) {
+      const pulse = 0.72 + Math.sin(world.simTime * 5 + i) * 0.28;
       ctx.save();
-      ctx.translate(pose.x, pose.y);
-      ctx.rotate(drawAngle);
-      ctx.fillStyle = '#94a3b8';
-      ctx.strokeStyle = '#334155';
-      ctx.lineWidth = Math.max(1.8, strokeW * 0.75);
-      ctx.lineJoin = 'round';
-      ctx.fillRect(s.radius * 0.2, -s.radius * 0.28, s.radius * 0.92, s.radius * 0.56);
-      ctx.strokeRect(s.radius * 0.2, -s.radius * 0.28, s.radius * 0.92, s.radius * 0.56);
+      ctx.strokeStyle = shapeLevel >= 20 ? '#ef4444' : '#f59e0b';
+      ctx.globalAlpha = gfx.lowDetailMode ? 0.5 : 0.42 * pulse + 0.25;
+      ctx.lineWidth = shapeLevel >= 20 ? 3.2 : 2.4;
+      ctx.beginPath();
+      ctx.arc(pose.x, pose.y, s.radius + 8 + (gfx.lowDetailMode ? 0 : Math.sin(world.simTime * 4 + i) * 2.5), 0, Math.PI * 2);
+      ctx.stroke();
       ctx.restore();
     }
 
-    ctx.fillStyle = s.hitFlash > 0 && gfx.damageEffects && !gfx.lowDetailMode ? '#ffffff' : s.color;
-    ctx.strokeStyle = outlineColor;
-    ctx.lineWidth = strokeW;
-    ctx.lineJoin = 'round';
-    drawShapePath(ctx, s, pose.x, pose.y, drawAngle);
-    ctx.fill();
-    ctx.stroke();
-
-    // Inner facet details for special / high-tier shapes
-    if (s.hitFlash <= 0 && !gfx.lowDetailMode) {
-      if (s.kind === 'hexagon' || s.kind === 'heptagon' || s.kind === 'octagon') {
-        ctx.save();
-        ctx.strokeStyle = outlineColor;
-        ctx.globalAlpha = 0.26;
-        ctx.lineWidth = Math.max(1.5, strokeW * 0.55);
-        drawPolygon(ctx, pose.x, pose.y, s.radius * 0.56, s.sides, -drawAngle * 0.5);
-        ctx.stroke();
-        ctx.restore();
-      } else if (s.kind === 'shiny_square' || s.kind === 'shiny_triangle' || s.kind === 'shiny_pentagon') {
-        ctx.save();
-        const pulse = 0.68 + 0.32 * Math.sin(world.simTime * 6 + pose.x * 0.05);
-        ctx.fillStyle = '#ffffff';
-        ctx.globalAlpha = 0.55 * pulse;
-        drawPolygon(ctx, pose.x, pose.y, s.radius * 0.38, s.sides, drawAngle + Math.PI / s.sides);
-        ctx.fill();
-        ctx.restore();
-      } else if (s.kind === 'egg') {
-        ctx.save();
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
-        ctx.beginPath();
-        ctx.arc(pose.x - s.radius * 0.22, pose.y - s.radius * 0.3, s.radius * 0.2, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
-    }
+    drawSingleShapeEntity(
+      ctx,
+      s,
+      pose.x,
+      pose.y,
+      drawAngle,
+      world.simTime,
+      isCrasher ? false : Boolean(gfx.lowDetailMode),
+      false,
+    );
 
     if (s.poisonTimer && s.poisonTimer > 0) {
       ctx.save();
@@ -720,6 +1186,32 @@ export function renderGameWorld(
       ctx.beginPath();
       ctx.arc(pose.x, pose.y, s.radius + 5, world.simTime * 3, world.simTime * 3 + Math.PI * 2);
       ctx.stroke();
+      ctx.restore();
+    }
+
+    if (shapeLevel > 1) {
+      const label = `Lv ${shapeLevel}`;
+      ctx.save();
+      ctx.font = 'bold 12px Inter, system-ui, sans-serif';
+      const tw = ctx.measureText(label).width;
+      const bw = Math.max(36, tw + 10);
+      const bh = 18;
+      const bx = pose.x - bw / 2;
+      const by = pose.y - s.radius - bh - 10;
+      const isDarkMap = world.mapTheme !== 'classic';
+      ctx.fillStyle = isDarkMap ? 'rgba(15, 23, 42, 0.86)' : 'rgba(255, 255, 255, 0.92)';
+      ctx.strokeStyle = shapeLevel >= 20 ? '#ef4444' : '#f59e0b';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = isDarkMap
+        ? (shapeLevel >= 20 ? '#fca5a5' : '#fcd34d')
+        : (shapeLevel >= 20 ? '#dc2626' : '#d97706');
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, pose.x, by + bh / 2 + 0.5);
       ctx.restore();
     }
 
@@ -739,9 +1231,12 @@ export function renderGameWorld(
 
     const col = TEAM_COLORS[p.teamColor];
     const fillHex = p.color || col.fill;
-    const strokeHex = p.color ? darkenHexColor(p.color, 0.25) : col.stroke;
+    const strokeHex = p.outlineColor || (p.color ? darkenHexColor(p.color, 0.25) : col.stroke);
+
+    const isDroneUnit = p.type === 'drone' || p.type === 'swarm' || p.type === 'minion';
 
     if (
+      !isDroneUnit &&
       (p.trail || (gfx.bulletTrails && (p.type === 'rocket' || p.type === 'missile' || p.speed > 620))) &&
       !gfx.simplifiedProjectiles &&
       !gfx.lowDetailMode
@@ -759,31 +1254,24 @@ export function renderGameWorld(
     }
 
     ctx.save();
-    if (gfx.glow && theme.neonGlow && !gfx.lowDetailMode) {
+    // Drones, swarms, and minions always keep their exact texture regardless of graphics settings
+    if (!isDroneUnit && gfx.glow && theme.neonGlow && !gfx.lowDetailMode) {
       ctx.fillStyle = col.glow;
       ctx.beginPath();
       ctx.arc(pose.x, pose.y, p.radius * 1.45, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = fillHex;
-    ctx.strokeStyle = strokeHex;
+    ctx.fillStyle = isDroneUnit ? col.fill : fillHex;
+    ctx.strokeStyle = isDroneUnit ? col.stroke : strokeHex;
     ctx.lineWidth = 2.2;
     ctx.lineJoin = 'round';
 
-    if (gfx.simplifiedProjectiles || gfx.lowDetailMode) {
+    if (!isDroneUnit && (gfx.simplifiedProjectiles || gfx.lowDetailMode)) {
       ctx.beginPath();
       ctx.arc(pose.x, pose.y, p.radius, 0, Math.PI * 2);
       ctx.fill();
-    } else if (p.shape) {
-      drawBulletShape(ctx, p.shape, pose.x, pose.y, p.radius, pose.angle);
-      ctx.fill();
-      ctx.stroke();
     } else if (p.type === 'drone' || p.type === 'swarm') {
       drawPolygon(ctx, pose.x, pose.y, p.radius * 1.18, 3, pose.angle);
-      ctx.fill();
-      ctx.stroke();
-    } else if (p.type === 'trap') {
-      drawStar(ctx, pose.x, pose.y, p.radius * 1.1, 3, pose.angle);
       ctx.fill();
       ctx.stroke();
     } else if (p.type === 'minion') {
@@ -796,6 +1284,14 @@ export function renderGameWorld(
       ctx.restore();
       ctx.beginPath();
       ctx.arc(pose.x, pose.y, p.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (p.shape) {
+      drawBulletShape(ctx, p.shape, pose.x, pose.y, p.radius, pose.angle);
+      ctx.fill();
+      ctx.stroke();
+    } else if (p.type === 'trap') {
+      drawStar(ctx, pose.x, pose.y, p.radius * 1.1, 3, pose.angle);
       ctx.fill();
       ctx.stroke();
     } else if (p.type === 'rocket' || p.type === 'missile') {
@@ -814,8 +1310,8 @@ export function renderGameWorld(
       ctx.stroke();
     }
 
-    if (p.isHealing && !gfx.simplifiedProjectiles) {
-      // Crisp white plus sign inside green healing bullets
+    if (p.isHealing && (isDroneUnit || !gfx.simplifiedProjectiles)) {
+      // Crisp white plus sign inside green healing bullets & healing drones
       const arm = Math.max(2.5, p.radius * 0.52);
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = Math.max(1.6, p.radius * 0.24);
@@ -871,15 +1367,16 @@ export function renderGameWorld(
       const fade = 1 - progress * 0.85;
       ctx.save();
       if (fx.kind === 'explosion') {
-        // 60% transparent blue circle (0.4 opacity)
-        ctx.fillStyle = fx.color || '#3b82f6';
+        // 60% transparent explosion circle (0.4 opacity) in custom color or blue
+        const exColor = fx.color || '#3b82f6';
+        ctx.fillStyle = exColor;
         ctx.globalAlpha = 0.4 * fade;
         ctx.beginPath();
         ctx.arc(fx.x, fx.y, fx.radius, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.globalAlpha = 0.72 * fade;
-        ctx.strokeStyle = '#2563eb';
+        ctx.strokeStyle = darkenHexColor(exColor, 0.24);
         ctx.lineWidth = 4;
         ctx.beginPath();
         ctx.arc(fx.x, fx.y, fx.radius, 0, Math.PI * 2);
@@ -986,12 +1483,12 @@ function drawTankEntity(
   for (let i = 0; i < cls.barrels.length; i++) {
     const b = cls.barrels[i];
     if (b.visible === false || (b.groupId && hiddenGroups?.has(b.groupId))) continue;
-    drawBarrel(ctx, b, scale, pose.angle, tank.autoTurretAngles[i]);
+    drawBarrel(ctx, b, scale, pose.angle, tank.autoTurretAngles[i], cls.outlineColor);
   }
 
   if (cls.bodyVisible !== false) {
     ctx.fillStyle = tank.hitFlash > 0 && gfx.damageEffects ? '#ffffff' : (cls.color || col.fill);
-    ctx.strokeStyle = col.stroke;
+    ctx.strokeStyle = cls.outlineColor || col.stroke;
     ctx.lineWidth = 3;
     ctx.lineJoin = 'round';
     drawTankBodyShape(ctx, cls.bodyShape, 0, 0, tank.radius, pose.angle);
@@ -1000,7 +1497,7 @@ function drawTankEntity(
   }
 
   if (cls.bodyVisible !== false && cls.isHealer) {
-    drawMedicPlusIcon(ctx, tank.radius, col.fill, col.stroke);
+    drawMedicPlusIcon(ctx, tank.radius, col.fill, cls.outlineColor || col.stroke);
   }
 
   if (sortedParts) {

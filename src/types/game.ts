@@ -128,6 +128,65 @@ export interface HealingAuraConfig {
   color?: string;
 }
 
+export interface ExplodingBulletsPowerConfig {
+  enabled: boolean;
+  radius: number; // 40..420 px
+  damage: number; // 5..250
+  color: string; // hex color for blast ring (60% transparent)
+  triggerOn: 'hit' | 'expire' | 'both';
+  friendlyFire?: boolean;
+}
+
+export interface PoisonBulletsPowerConfig {
+  enabled: boolean;
+  dps: number; // 1..150
+  duration: number; // 0.5..15 s
+  color: string; // hex color for poison ring
+  stacks?: boolean;
+}
+
+export interface StealthPowerConfig {
+  enabled: boolean;
+  delay: number; // 0.1..8 s stationary before stealth starts
+  transparency: number; // 0.05..0.98 (0.85 = 85% transparent -> 0.15 opacity)
+  fadeSpeed: number; // 0.2..4.0 opacity/sec
+  allowMoveWhileStealthed: boolean;
+  moveGraceDuration: number; // 0.5..12 s moving while keeping stealth
+  breakOnFire: boolean;
+}
+
+export interface HealingBulletsPowerConfig {
+  enabled: boolean;
+  healAmount: number; // 2..120 base heal per hit
+  scaleWithHealingPower: boolean;
+  color: string; // hex color
+  pierceAllies?: boolean;
+  canStillDamageEnemies?: boolean;
+}
+
+export interface TankPowersConfig {
+  explodingBullets?: ExplodingBulletsPowerConfig;
+  poisonBullets?: PoisonBulletsPowerConfig;
+  stealth?: StealthPowerConfig;
+  healingBullets?: HealingBulletsPowerConfig;
+}
+
+export type MobileControlElementId =
+  | 'moveJoystick'
+  | 'aimJoystick'
+  | 'autoAltButtons'
+  | 'abilityButtons'
+  | 'statusHud'
+  | 'utilityBar';
+
+export interface MobileControlPlacement {
+  x: number; // 0..100 (% from left edge of screen, center anchor)
+  y: number; // 0..100 (% from top edge of screen, center anchor)
+  scale: number; // 0.5..1.8
+}
+
+export type MobileControlLayout = Record<MobileControlElementId, MobileControlPlacement>;
+
 export interface AreaEffect {
   id: string;
   kind: 'explosion' | 'heal_aura' | 'heal_pulse' | 'poison_pulse';
@@ -154,12 +213,151 @@ export type ShapeKind =
   | 'hexagon'
   | 'heptagon'
   | 'octagon'
+  | 'nonagon'
+  | 'decagon'
+  | 'hendecagon'
+  | 'dodecagon'
+  | 'tridecagon'
   | 'crasher'
   | 'sentry_crasher'
   | 'shiny_square'
   | 'shiny_triangle'
   | 'shiny_pentagon'
-  | 'green_gem';
+  | 'green_gem'
+  // 8 Super-Rare Shapes (1 in 9,000 to 1 in 99,999)
+  | 'astral_diamond'
+  | 'void_prism'
+  | 'solar_relic'
+  | 'cobalt_obelisk'
+  | 'crimson_nova'
+  | 'ether_lotus'
+  | 'quantum_cube'
+  | 'celestial_crown';
+
+export type SuperRareShapeKind =
+  | 'astral_diamond'
+  | 'void_prism'
+  | 'solar_relic'
+  | 'cobalt_obelisk'
+  | 'crimson_nova'
+  | 'ether_lotus'
+  | 'quantum_cube'
+  | 'celestial_crown';
+
+export type ShapeTypeId = 'shiny' | 'legendary' | 'rainbow' | string;
+
+export type ShapeTypeVisualEffect =
+  | 'none'
+  | 'shiny_pulse'
+  | 'legendary_aura'
+  | 'rainbow_cycle'
+  | 'sparkle'
+  | 'ring';
+
+export interface ShapeTypeConfig {
+  id: ShapeTypeId;
+  name: string;
+  description?: string;
+  color: string;
+  outlineColor?: string;
+  /** Optional per-shape color overrides (e.g. Legendary Eggs are pitch black '#000000'). */
+  overridesByShapeKind?: Record<string, string>;
+  healthMultiplier: number; // e.g. 1.32 for +32%, 2.0 for 2x
+  healthBonus: number; // flat HP bonus added after multiplier
+  xpMultiplier: number; // e.g. 9.0 for +800%, 81.0 for +8,000%
+  xpBonus: number; // flat XP bonus added after multiplier
+  rarityOneIn: number; // e.g. 843217 means 1 in 843,217 chance
+  visualEffect: ShapeTypeVisualEffect;
+  enabled: boolean;
+  isBuiltIn?: boolean;
+  isVanillaDerived?: boolean;
+}
+
+export interface ShapeNode {
+  id: string;
+  /** Normalized X coordinate relative to shape radius (-2.5..2.5) */
+  x: number;
+  /** Normalized Y coordinate relative to shape radius (-2.5..2.5) */
+  y: number;
+}
+
+export type ShapeLayerPrimitive =
+  | 'polygon'
+  | 'circle'
+  | 'rect'
+  | 'star'
+  | 'diamond'
+  | 'ring'
+  | 'custom_nodes';
+
+export interface ShapeLayer {
+  id: string;
+  name: string;
+  primitive: ShapeLayerPrimitive;
+  sides?: number;
+  color: string;
+  outlineColor?: string;
+  outlineWidth: number;
+  /** Offset X relative to radius (-2..2) */
+  offsetX: number;
+  /** Offset Y relative to radius (-2..2) */
+  offsetY: number;
+  scale: number; // 0.1..3.0
+  rotation: number; // radians
+  opacity: number; // 0..1
+  zIndex: number; // <0 behind main shape, >=0 in front
+  visible: boolean;
+  nodes?: ShapeNode[];
+}
+
+export type CustomShapeBehavior =
+  | 'static'
+  | 'drift'
+  | 'chase'
+  | 'regen'
+  | 'burst_death'
+  | 'phase';
+
+export interface CustomShapeConfig {
+  id: string;
+  name: string;
+  description: string;
+  isCustom?: boolean;
+  isVanillaDerived?: boolean;
+  replacesStockKind?: ShapeKind;
+  isSuperRare?: boolean;
+  sides: number;
+  radius: number;
+  hp: number;
+  damage: number;
+  xp: number;
+  score: number;
+  mass: number;
+  color: string;
+  outlineColor?: string;
+  outlineWidth: number;
+  opacity: number; // 0.05..1
+  nodes: ShapeNode[];
+  collisionMode: 'circle' | 'polygon';
+  collisionRadiusScale: number; // 0.4..1.8
+  layers: ShapeLayer[];
+  behavior: CustomShapeBehavior;
+  angularVel: number;
+  rarityOneIn?: number; // optional exact rarity (1 in N)
+  spawnWeight: number;
+  centerBias?: boolean;
+  allowedTypeIds?: string[]; // empty/undefined = all Types allowed
+  packId?: string;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface GamePackContentToggles {
+  tanks: boolean;
+  shapes: boolean;
+  types: boolean;
+  upgrades: boolean;
+}
 
 export type BossType =
   | 'guardian'
@@ -178,13 +376,15 @@ export interface BarrelConfig {
   width: number;
   shape: BarrelShape;
   color?: string;
+  outlineColor?: string;
   delay: number; // 0..1 phase offset in reload cycle
   projectileType: ProjectileType;
   weaponBehavior: WeaponBehavior;
   damageMultiplier: number;
   reloadTime: number; // seconds base
   bulletSpeed: number; // px/s base
-  bulletSize: number; // radius px
+  bulletSize: number; // radius px (used when bulletSizeOverride is true)
+  bulletSizeOverride?: boolean; // when false/undefined, barrel.width / 2 determines bullet size
   bulletLifespan: number; // seconds
   penetration: number; // base health of projectile
   recoil: number; // impulse
@@ -196,6 +396,7 @@ export interface BarrelConfig {
   maxDrones?: number;
   bulletShape?: BulletShape;
   bulletColor?: string;
+  bulletOutlineColor?: string;
   bulletTrail?: boolean;
   bulletKnockback?: number;
   bulletSpin?: number;
@@ -231,10 +432,15 @@ export interface TankClassConfig {
   fovMultiplier: number;
   stealthFactor: number; // 0 = visible, 1 = full stealth when stationary
   color?: string;
+  outlineColor?: string;
+  bulletColor?: string;
+  bulletOutlineColor?: string;
+  bulletShape?: BulletShape;
   barrels: BarrelConfig[];
   isHealer?: boolean;
   auraConfig?: HealingAuraConfig;
   abilities?: TankAbilityConfig[];
+  powers?: TankPowersConfig;
   isCustom?: boolean;
   isStarter?: boolean;
   replacesStockId?: string;
@@ -259,13 +465,22 @@ export interface TankPack {
   version: number;
   tanks: TankClassConfig[];
   starterTankIds: string[];
+  shapes?: CustomShapeConfig[];
+  types?: ShapeTypeConfig[];
+  deletedStockTankIds?: string[];
+  deletedStockShapeIds?: string[];
+  deletedTypeIds?: string[];
+  contentEnabled?: GamePackContentToggles;
+  isGamePack?: boolean;
   createdAt: number;
   updatedAt: number;
   metadata?: Record<string, unknown>;
 }
 
+export type GamePack = TankPack;
+
 export interface TankPackExportPayload {
-  format: 'httos-io-pack';
+  format: 'httos-io-pack' | 'httos-io-game-pack';
   version: number;
   exportedAt: number;
   pack: TankPack;
@@ -314,8 +529,9 @@ export interface TankEntity {
   barrelBurstTimer: number[];
   autoTurretAngles: number[];
   hitFlash: number;
-  opacity: number; // for stalker/manager stealth
+  opacity: number; // for stalker/manager/power stealth
   idleTime: number;
+  stealthMoveGraceLeft?: number; // seconds remaining to keep stealth while moving
   invincibleTimer: number;
   godMode?: boolean;
   infiniteHp?: boolean;
@@ -330,7 +546,7 @@ export interface TankEntity {
   moveY: number;
   lastDamagedById?: string;
   lastDamagedByName?: string;
-  lastDamagedByType?: 'bot' | 'player' | 'boss' | 'hazard';
+  lastDamagedByType?: 'bot' | 'player' | 'boss' | 'shape' | 'hazard';
   startingTreeRootId?: string;
   isAdmin?: boolean;
   abilityCooldowns?: Record<string, number>;
@@ -380,16 +596,24 @@ export interface ProjectileEntity {
   barrelIdx: number;
   shape?: BulletShape;
   color?: string;
+  outlineColor?: string;
   trail?: boolean;
   spin?: number;
   isHealing?: boolean;
   healAmount?: number;
+  healPierceAllies?: boolean;
+  healCanDamageEnemies?: boolean;
   poisonDps?: number;
   poisonDuration?: number;
+  poisonStacks?: boolean;
+  poisonColor?: string;
   homingRadius?: number;
   homingTurnRate?: number;
   explodeRadius?: number;
   explodeDamage?: number;
+  explodeColor?: string;
+  explodeTriggerOn?: 'hit' | 'expire' | 'both';
+  explodeFriendlyFire?: boolean;
   hitTargets?: Map<string, number>;
   targetX?: number;
   targetY?: number;
@@ -402,6 +626,8 @@ export interface ProjectileEntity {
 export interface ShapeEntity {
   id: string;
   kind: ShapeKind;
+  customShapeId?: string;
+  customName?: string;
   x: number;
   y: number;
   vx: number;
@@ -409,13 +635,27 @@ export interface ShapeEntity {
   angle: number;
   angularVel: number;
   radius: number;
+  collisionRadius?: number;
+  collisionMode?: 'circle' | 'polygon';
   hp: number;
   maxHp: number;
   damage: number;
   xpValue: number;
   scoreValue: number;
   color: string;
+  outlineColor?: string;
+  outlineWidth?: number;
+  opacity?: number;
   sides: number;
+  nodes?: ShapeNode[];
+  layers?: ShapeLayer[];
+  behavior?: CustomShapeBehavior;
+  isSuperRare?: boolean;
+  rarityOneIn?: number;
+  shapeTypeId?: ShapeTypeId;
+  shapeTypeName?: string;
+  shapeTypeEffect?: ShapeTypeVisualEffect;
+  typeApplied?: boolean;
   hitFlash: number;
   poisonTimer?: number;
   poisonDps?: number;
@@ -423,6 +663,16 @@ export interface ShapeEntity {
   poisonSourceName?: string;
   mass?: number;
   actionTimer?: number;
+  phaseTimer?: number;
+  // Shape progression (internalXp & internalScore are NEVER exposed in UI or network snapshots)
+  level?: number;
+  internalXp?: number;
+  internalScore?: number;
+  baseRadius?: number;
+  baseMaxHp?: number;
+  baseDamage?: number;
+  baseRegenRate?: number;
+  rewardClaimed?: boolean;
   prevX?: number;
   prevY?: number;
   prevAngle?: number;
@@ -552,6 +802,7 @@ export interface ControlSettings {
   mobileHudOpacity: number; // 0.3..1.0
   mobileButtonScale: number; // 0.7..1.4
   forceMobileControls: boolean;
+  mobileLayout?: MobileControlLayout;
 }
 
 export interface AudioSettings {
@@ -596,6 +847,7 @@ export interface PlayerSaveData {
   loadedPackIds: string[];
   sandboxConfiguredLevelLimit?: number;
   sandboxLevelCapEnabled?: boolean;
+  sandboxInfiniteLevels?: boolean;
   sandboxInstantMax?: boolean;
   graphics: GraphicsSettings;
   controls: ControlSettings;
@@ -610,6 +862,8 @@ export interface PlayerSaveData {
   matchHistory: MatchRecord[];
   lastMatchXp?: number;
   lastMatchLevel?: number;
+  customShapes?: CustomShapeConfig[];
+  customShapeTypes?: ShapeTypeConfig[];
 }
 
 export interface ArenaConfig {
@@ -636,11 +890,30 @@ export interface ArenaConfig {
   autoExpandedLevelLimit?: boolean;
   highestRequiredCustomLevel?: number;
   levelCapEnabled?: boolean;
+  infiniteLevels?: boolean;
   instantMaxLevel?: boolean;
   activePackId?: string | null;
   activePackName?: string | null;
+  activePackIds?: string[];
+  activePackTanks?: TankClassConfig[];
+  activePackShapes?: CustomShapeConfig[];
+  activePackTypes?: ShapeTypeConfig[];
+  activeDeletedShapeIds?: string[];
+  activeDeletedTankIds?: string[];
+  activeContentEnabled?: GamePackContentToggles;
   customTankCount?: number;
+  customShapeCount?: number;
   hasCustomTanks?: boolean;
+}
+
+export interface LobbyPackRequirement {
+  id: string;
+  name: string;
+  version: number;
+  tankCount: number;
+  shapeCount?: number;
+  typeCount?: number;
+  isGamePack?: boolean;
 }
 
 export interface LobbySettings {
@@ -666,10 +939,18 @@ export interface LobbySettings {
   autoExpandedLevelLimit?: boolean;
   highestRequiredCustomLevel?: number;
   levelCapEnabled?: boolean;
+  infiniteLevels?: boolean;
   instantMaxLevel?: boolean;
   activePackId?: string | null;
   activePackName?: string | null;
+  activePackIds?: string[];
+  activePackMeta?: LobbyPackRequirement[];
   activePackTanks?: TankClassConfig[];
+  activePackShapes?: CustomShapeConfig[];
+  activePackTypes?: ShapeTypeConfig[];
+  activeDeletedShapeIds?: string[];
+  activeDeletedTankIds?: string[];
+  activeContentEnabled?: GamePackContentToggles;
   teamBalancing: boolean;
   isPublic: boolean;
   region: string;
@@ -695,9 +976,12 @@ export interface ServerListing {
   hasCustomTanks: boolean;
   activePackId?: string | null;
   activePackName?: string | null;
+  activePackMeta?: LobbyPackRequirement[];
   customTankCount: number;
+  customShapeCount?: number;
   configuredLevelLimit?: number;
   effectiveLevelLimit?: number;
+  infiniteLevels?: boolean;
 }
 
 export interface LobbyPlayerInfo {
@@ -718,4 +1002,5 @@ export interface ChatMessage {
   text: string;
   timestamp: number;
   system?: boolean;
+  channel?: 'all' | 'team';
 }

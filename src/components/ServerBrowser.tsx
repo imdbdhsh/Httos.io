@@ -117,14 +117,79 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
     configuredLevelLimit: DEFAULT_CONFIGURED_LEVEL_LIMIT,
     levelCapEnabled: true,
     instantMaxLevel: false,
+    infiniteLevels: false,
     activePackId: null,
     activePackName: null,
+    activePackIds: [],
+    activePackMeta: [],
     activePackTanks: [],
+    activePackShapes: [],
+    activePackTypes: [],
+    activeDeletedShapeIds: [],
+    activeDeletedTankIds: [],
+    activeContentEnabled: { tanks: true, shapes: true, types: true, upgrades: true },
     teamBalancing: true,
     isPublic: true,
     region: 'US-East',
     teamColors: ['red', 'blue', 'green', 'purple'],
   });
+
+  const rebuildSelectedPacks = (nextIds: string[]) => {
+    const selectedPacks = save.packs.filter((pk) => nextIds.includes(pk.id));
+    const mergedTanks = selectedPacks.flatMap((pk) => pk.tanks.filter((t) => t.isCustom));
+    const seenTankIds = new Set<string>();
+    const dedupedTanks = mergedTanks.filter((t) => {
+      if (seenTankIds.has(t.id)) return false;
+      seenTankIds.add(t.id);
+      return true;
+    });
+
+    const mergedShapes = selectedPacks.flatMap((pk) => pk.shapes ?? []);
+    const seenShapeIds = new Set<string>();
+    const dedupedShapes = mergedShapes.filter((s) => {
+      if (seenShapeIds.has(s.id)) return false;
+      seenShapeIds.add(s.id);
+      return true;
+    });
+
+    const mergedTypes = selectedPacks.flatMap((pk) => pk.types ?? []);
+    const seenTypeIds = new Set<string>();
+    const dedupedTypes = mergedTypes.filter((t) => {
+      if (seenTypeIds.has(t.id)) return false;
+      seenTypeIds.add(t.id);
+      return true;
+    });
+
+    const deletedShapeIds = Array.from(new Set(selectedPacks.flatMap((pk) => pk.deletedStockShapeIds ?? [])));
+    const deletedTankIds = Array.from(new Set(selectedPacks.flatMap((pk) => pk.deletedStockTankIds ?? [])));
+
+    const meta = selectedPacks.map((pk) => ({
+      id: pk.id,
+      name: pk.name,
+      version: pk.version,
+      tankCount: pk.tanks.filter((t) => t.isCustom).length,
+      shapeCount: (pk.shapes ?? []).length,
+      typeCount: (pk.types ?? []).length,
+      isGamePack: true,
+    }));
+    setNewLobby((p) => ({
+      ...p,
+      activePackIds: selectedPacks.map((pk) => pk.id),
+      activePackId: selectedPacks[0]?.id ?? null,
+      activePackName:
+        selectedPacks.length === 1
+          ? selectedPacks[0].name
+          : selectedPacks.length > 1
+          ? `${selectedPacks.length} Game Packs`
+          : null,
+      activePackMeta: meta,
+      activePackTanks: dedupedTanks,
+      activePackShapes: dedupedShapes,
+      activePackTypes: dedupedTypes,
+      activeDeletedShapeIds: deletedShapeIds,
+      activeDeletedTankIds: deletedTankIds,
+    }));
+  };
 
   const copyText = (key: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
@@ -144,6 +209,7 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
             allowAdminMode: false,
             allowCustomTanks: false,
             instantMaxLevel: false,
+            infiniteLevels: false,
           }));
         }
       })
@@ -176,13 +242,31 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
       onChat: (msg) => {
         setLobby((prev) => (prev ? { ...prev, chat: [...prev.chat, msg].slice(-40) } : prev));
       },
-      onGameStarted: ({ roomId, arenaConfig, myTankId, isAdmin, isOwner }) => {
+      onGameStarted: ({
+        roomId,
+        arenaConfig,
+        myTankId,
+        isAdmin,
+        isOwner,
+        activePackTanks,
+        activePackShapes,
+        activePackTypes,
+        activeDeletedShapeIds,
+        activeContentEnabled,
+      }) => {
         const officialRoom = roomId.startsWith('official_');
         const ownerBool = Boolean(isOwner ?? lobby?.ownerId === mpClient.clientId);
         const meInLobby = lobby?.players.find((p) => p.id === mpClient.clientId);
         onEnterOnlineGame({
           roomId,
-          arenaConfig,
+          arenaConfig: {
+            ...arenaConfig,
+            ...(activePackTanks ? { activePackTanks } : {}),
+            ...(activePackShapes ? { activePackShapes } : {}),
+            ...(activePackTypes ? { activePackTypes } : {}),
+            ...(activeDeletedShapeIds ? { activeDeletedShapeIds } : {}),
+            ...(activeContentEnabled ? { activeContentEnabled } : {}),
+          },
           myTankId,
           isOwner: ownerBool,
           isAdmin: Boolean(isAdmin ?? (ownerBool || meInLobby?.isAdmin)),
@@ -196,6 +280,12 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
         setLobby(null);
         setErrorMsg(msg);
         refreshServers();
+      },
+      onMissingPack: (packs) => {
+        if (packs.length > 0) {
+          const summary = packs.map((pk) => `${pk.name} (v${pk.version})`).join(', ');
+          setErrorMsg(`Missing/outdated custom pack: ${summary}. Server will sync active tank definitions.`);
+        }
       },
       onError: (msg) => {
         setErrorMsg(msg);
@@ -211,6 +301,10 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
     setErrorMsg(null);
     try {
       await mpClient.connect(customAddr);
+      const clientPackVersions: Record<string, number> = {};
+      for (const pk of save.packs) {
+        clientPackVersions[pk.id] = pk.version;
+      }
       mpClient.joinLobby(
         srv.id,
         save.playerName || 'Player',
@@ -218,6 +312,7 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
         'tank',
         password,
         undefined,
+        clientPackVersions,
       );
       setPasswordPrompt(null);
       setJoinPassword('');
@@ -291,7 +386,7 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
                 )}
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {lobby.settings.mode.toUpperCase()} · {lobby.settings.mapSize} · {lobby.settings.xpMultiplier}x XP · Bots: {lobby.settings.botCount} · Max Lv {lobby.settings.effectiveLevelLimit ?? lobby.settings.maxLevel}
+                {lobby.settings.mode.toUpperCase()} · {lobby.settings.mapSize} · {lobby.settings.xpMultiplier}x XP · Bots: {lobby.settings.botCount} · {lobby.settings.infiniteLevels ? '∞ Levels' : `Max Lv ${lobby.settings.effectiveLevelLimit ?? lobby.settings.maxLevel}`}
               </p>
             </div>
           </div>
@@ -431,11 +526,16 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
                 <span className="text-slate-400">No messages yet.</span>
               ) : (
                 lobby.chat.map((m) => (
-                  <div key={m.id}>
-                    <span className="font-bold" style={{ color: TEAM_COLORS[m.teamColor].fill }}>
-                      {m.sender}:{' '}
+                  <div key={m.id} className="flex items-baseline gap-1.5">
+                    <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                      {new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
-                    <span>{m.text}</span>
+                    <div className="min-w-0 break-words">
+                      <span className="font-bold" style={{ color: TEAM_COLORS[m.teamColor].fill }}>
+                        {m.sender}:{' '}
+                      </span>
+                      <span>{m.text}</span>
+                    </div>
                   </div>
                 ))
               )}
@@ -747,10 +847,6 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
                     setNewLobby((p) => ({
                       ...p,
                       mode: nextMode,
-                      allowCustomTanks: nextMode === 'sandbox' ? p.allowCustomTanks : false,
-                      activePackId: nextMode === 'sandbox' ? p.activePackId : null,
-                      activePackName: nextMode === 'sandbox' ? p.activePackName : null,
-                      activePackTanks: nextMode === 'sandbox' ? p.activePackTanks : [],
                       botCount: nextMode === 'sandbox' ? 0 : p.botCount === 0 ? DEFAULT_BOT_COUNTS.fallback : p.botCount,
                     }));
                   }}
@@ -848,7 +944,7 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
               {/* Maximum Player Level Controls */}
               {(() => {
                 const chosenPackTanks =
-                  newLobby.mode === 'sandbox' && newLobby.allowCustomTanks
+                  !newLobby.noCheats && newLobby.allowCustomTanks
                     ? (newLobby.activePackTanks ?? [])
                     : [];
                 const previewLimit = computeEffectiveLevelLimit(
@@ -862,7 +958,9 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
                         Maximum Player Level
                       </span>
                       <span className="font-mono font-bold text-sky-600 dark:text-sky-400">
-                        Effective: Lv {newLobby.mode === 'sandbox' && newLobby.levelCapEnabled === false ? HARD_MAX_PLAYER_LEVEL : previewLimit.effectiveLevelLimit}
+                        {!newLobby.noCheats && newLobby.infiniteLevels
+                          ? `Effective: ∞ (upgrades capped at Lv ${previewLimit.effectiveLevelLimit})`
+                          : `Effective: Lv ${newLobby.mode === 'sandbox' && newLobby.levelCapEnabled === false ? HARD_MAX_PLAYER_LEVEL : previewLimit.effectiveLevelLimit}`}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -920,33 +1018,104 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
                 );
               })()}
 
-              {/* Sandbox Custom Pack Selector */}
-              {newLobby.mode === 'sandbox' && newLobby.allowCustomTanks && (
-                <div className="sm:col-span-2 p-3 rounded-xl bg-amber-500/8 border border-amber-500/30 flex flex-col gap-2">
-                  <label className="font-bold text-amber-800 dark:text-amber-200">
-                    Active Custom Pack (triggers CUSTOM server badge when pack has custom tanks)
+              {/* Game Pack Selector (All non-NoCheats Custom Lobbies) */}
+              {!newLobby.noCheats && (
+                <div className="sm:col-span-2 p-3 rounded-xl bg-amber-500/8 border border-amber-500/30 flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="font-bold text-amber-800 dark:text-amber-200">
+                      Game Packs (Tanks, Shapes &amp; Types)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => rebuildSelectedPacks([])}
+                      className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:underline"
+                    >
+                      Vanilla Only
+                    </button>
+                  </div>
+                  {save.packs.length === 0 ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      No Game Packs yet. Create one in the Garage to distribute custom tanks, shapes, and Types to players.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
+                      {save.packs.map((pk) => {
+                        const selected = (newLobby.activePackIds ?? []).includes(pk.id);
+                        return (
+                          <label
+                            key={pk.id}
+                            className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border cursor-pointer text-xs ${
+                              selected
+                                ? 'bg-amber-500/15 border-amber-500/50 text-slate-900 dark:text-white font-semibold'
+                                : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={selected}
+                                onChange={(e) => {
+                                  const prevIds = newLobby.activePackIds ?? [];
+                                  const nextIds = e.target.checked
+                                    ? Array.from(new Set([...prevIds, pk.id]))
+                                    : prevIds.filter((id) => id !== pk.id);
+                                  rebuildSelectedPacks(nextIds);
+                                }}
+                                className="accent-amber-500"
+                              />
+                              <span className="truncate">{pk.name}</span>
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
+                              {pk.tanks.length}T · {(pk.shapes ?? []).length}S
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Server Content Toggles */}
+                  <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px]">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">Categories:</span>
+                    {(['tanks', 'shapes', 'types', 'upgrades'] as const).map((cat) => {
+                      const toggles = newLobby.activeContentEnabled ?? { tanks: true, shapes: true, types: true, upgrades: true };
+                      return (
+                        <label key={cat} className="flex items-center gap-1 cursor-pointer capitalize">
+                          <input
+                            type="checkbox"
+                            checked={toggles[cat]}
+                            onChange={(e) =>
+                              setNewLobby((p) => ({
+                                ...p,
+                                activeContentEnabled: {
+                                  ...(p.activeContentEnabled ?? { tanks: true, shapes: true, types: true, upgrades: true }),
+                                  [cat]: e.target.checked,
+                                },
+                              }))
+                            }
+                            className="accent-amber-500"
+                          />
+                          <span>{cat}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {/* Rare Shapes & Types Multiplier */}
+                  <label className="flex items-center gap-3 pt-1 text-[11px]">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                      Rare Shape / Type Roll: <strong className="font-mono">{(newLobby.rareShapeMultiplier ?? 1).toFixed(1)}×</strong>
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={10}
+                      step={0.5}
+                      value={newLobby.rareShapeMultiplier ?? 1}
+                      onChange={(e) => setNewLobby((p) => ({ ...p, rareShapeMultiplier: Number(e.target.value) }))}
+                      className="flex-1 accent-amber-500"
+                    />
                   </label>
-                  <select
-                    value={newLobby.activePackId ?? ''}
-                    onChange={(e) => {
-                      const pid = e.target.value || null;
-                      const chosen = save.packs.find((pk) => pk.id === pid);
-                      setNewLobby((p) => ({
-                        ...p,
-                        activePackId: chosen?.id ?? null,
-                        activePackName: chosen?.name ?? null,
-                        activePackTanks: chosen ? chosen.tanks : [],
-                      }));
-                    }}
-                    className="w-full h-9 px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs"
-                  >
-                    <option value="">None (Stock Tanks Only)</option>
-                    {save.packs.map((pk) => (
-                      <option key={pk.id} value={pk.id}>
-                        {pk.name} ({pk.tanks.length} custom tank{pk.tanks.length === 1 ? '' : 's'})
-                      </option>
-                    ))}
-                  </select>
                 </div>
               )}
 
@@ -973,6 +1142,7 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
                         allowAdminMode: enabled ? false : p.allowAdminMode,
                         allowCustomTanks: enabled ? false : p.allowCustomTanks,
                         instantMaxLevel: enabled ? false : p.instantMaxLevel,
+                        infiniteLevels: enabled ? false : p.infiniteLevels,
                         activePackId: enabled ? null : p.activePackId,
                         activePackName: enabled ? null : p.activePackName,
                         activePackTanks: enabled ? [] : p.activePackTanks,
@@ -985,29 +1155,34 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
 
                 <label
                   className={`flex items-center gap-2 p-2.5 rounded-lg border ${
-                    newLobby.mode === 'sandbox' && !newLobby.noCheats
+                    !newLobby.noCheats
                       ? 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 cursor-pointer'
                       : 'bg-slate-100/70 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800 opacity-60 cursor-not-allowed'
                   }`}
                 >
                   <input
                     type="checkbox"
-                    disabled={newLobby.mode !== 'sandbox' || Boolean(newLobby.noCheats)}
-                    checked={!newLobby.noCheats && newLobby.mode === 'sandbox' && Boolean(newLobby.allowCustomTanks)}
+                    disabled={Boolean(newLobby.noCheats)}
+                    checked={!newLobby.noCheats && Boolean(newLobby.allowCustomTanks)}
                     onChange={(e) => {
                       const enabled = e.target.checked;
                       const defaultPack = save.packs.find((pk) => pk.id === save.activePackId) ?? save.packs[0];
                       setNewLobby((p) => ({
                         ...p,
                         allowCustomTanks: enabled,
+                        activePackIds: enabled && defaultPack ? [defaultPack.id] : [],
                         activePackId: enabled && defaultPack ? defaultPack.id : null,
                         activePackName: enabled && defaultPack ? defaultPack.name : null,
+                        activePackMeta:
+                          enabled && defaultPack
+                            ? [{ id: defaultPack.id, name: defaultPack.name, version: defaultPack.version, tankCount: defaultPack.tanks.filter((t) => t.isCustom).length }]
+                            : [],
                         activePackTanks: enabled && defaultPack ? defaultPack.tanks : [],
                       }));
                     }}
                     className="accent-sky-500"
                   />
-                  <span className="font-medium">Custom Tanks (Sandbox)</span>
+                  <span className="font-medium">Allow Custom Tanks</span>
                 </label>
 
                 <label
@@ -1026,6 +1201,18 @@ export const ServerBrowser: React.FC<ServerBrowserProps> = ({
                   />
                   <span className="font-medium">Admin Mode</span>
                 </label>
+
+                {!newLobby.noCheats && (
+                  <label className="flex items-center gap-2 p-2.5 rounded-lg bg-indigo-500/10 border border-indigo-500/35 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(newLobby.infiniteLevels)}
+                      onChange={(e) => setNewLobby((p) => ({ ...p, infiniteLevels: e.target.checked }))}
+                      className="accent-indigo-500"
+                    />
+                    <span className="font-bold text-indigo-800 dark:text-indigo-200">Infinite Levels</span>
+                  </label>
+                )}
 
                 {newLobby.mode === 'sandbox' && !newLobby.noCheats && (
                   <>

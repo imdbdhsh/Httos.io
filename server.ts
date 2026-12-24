@@ -12,23 +12,42 @@ import {
   DEFAULT_BOT_COUNTS,
   DEFAULT_CONFIGURED_LEVEL_LIMIT,
   HARD_MAX_PLAYER_LEVEL,
-  HEALER_STAT_DEFINITIONS,
-  STAT_DEFINITIONS,
+  getActiveStatDefinitions,
+  getStatCapForTank,
 } from './src/game/constants.ts';
 import { GameEngine } from './src/game/engine.ts';
-import { computeEffectiveLevelLimit, computePackServerMetadata } from './src/game/packs.ts';
+import { computeEffectiveLevelLimit, computePackServerMetadata, DEFAULT_CONTENT_TOGGLES } from './src/game/packs.ts';
 import { setTankLevelDirectly, upgradeTankStat } from './src/game/progression.ts';
+import { validateAndSanitizeCustomShape, validateAndSanitizeShapeType } from './src/game/shapes.ts';
 import { getTankClass, validateAndSanitizeTankConfig } from './src/game/tanks.ts';
+import {
+  generateSecureUserId,
+  getOrCreateLocalStandaloneUserId,
+  getUserIdStatus,
+  hashUserIdForOwnership,
+  isLocalModeRequest,
+  isLocalUserIdCheckDisabled,
+  issueUserIdCookie,
+  readUserIdCookie,
+  verifyOriginForCsrf,
+  verifyOwnershipHash,
+} from './src/server/userId.ts';
 import type {
   AbilityType,
   ArenaConfig,
   BossType,
   ChatMessage,
+  CustomShapeConfig,
+  GameMode,
+  GamePackContentToggles,
+  LobbyPackRequirement,
   LobbyPlayerInfo,
   LobbySettings,
   ServerListing,
   ShapeKind,
   ShapeSpawnPreset,
+  ShapeTypeConfig,
+  ShapeTypeId,
   StatKey,
   TankClassConfig,
   TeamColorId,
@@ -38,8 +57,28 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
+const HOST = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').trim() || null;
+const WS_URL = (process.env.WS_URL || '').trim() || null;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const FORCE_NO_CHEATS = process.env.NO_CHEATS === '1' || process.env.NO_CHEATS === 'true';
+const ENV_ENABLE_CUSTOM_TANKS = process.env.ENABLE_CUSTOM_TANKS === undefined
+  ? true
+  : process.env.ENABLE_CUSTOM_TANKS !== '0' && process.env.ENABLE_CUSTOM_TANKS !== 'false';
+const ENV_ENABLE_BOTS = process.env.ENABLE_BOTS === undefined
+  ? true
+  : process.env.ENABLE_BOTS !== '0' && process.env.ENABLE_BOTS !== 'false';
+const ENV_MAX_PLAYERS = Math.max(2, Math.min(64, Number(process.env.MAX_PLAYERS) || 24));
+const ENV_DEFAULT_GAME_MODE: GameMode =
+  process.env.DEFAULT_GAME_MODE === 'two_teams' ||
+  process.env.DEFAULT_GAME_MODE === 'four_teams' ||
+  process.env.DEFAULT_GAME_MODE === 'sandbox'
+    ? process.env.DEFAULT_GAME_MODE
+    : 'ffa';
+const ENV_DEFAULT_LEVEL_LIMIT = Math.max(
+  15,
+  Math.min(HARD_MAX_PLAYER_LEVEL, Number(process.env.DEFAULT_LEVEL_LIMIT) || DEFAULT_CONFIGURED_LEVEL_LIMIT),
+);
 
 interface ConnectedClient {
   id: string;
@@ -70,6 +109,7 @@ interface GameRoom {
   status: 'waiting' | 'playing';
   locked: boolean;
   ownerId: string;
+  ownerIdHash?: string;
   ownerName: string;
   adminIds: Set<string>;
   bannedEntries: Map<string, BannedEntry>;
@@ -103,19 +143,86 @@ function sanitizeCustomTankList(rawList: unknown): TankClassConfig[] {
   return out;
 }
 
+function sanitizeCustomShapeList(rawList: unknown): CustomShapeConfig[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: CustomShapeConfig[] = [];
+  for (const item of rawList.slice(0, 64)) {
+    const check = validateAndSanitizeCustomShape(item);
+    if (check.valid && check.config) {
+      out.push(check.config);
+    }
+  }
+  return out;
+}
+
+function sanitizeShapeTypeList(rawList: unknown): ShapeTypeConfig[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: ShapeTypeConfig[] = [];
+  for (const item of rawList.slice(0, 32)) {
+    const check = validateAndSanitizeShapeType(item);
+    if (check.valid && check.config) {
+      out.push(check.config);
+    }
+  }
+  return out;
+}
+
+function sanitizeIdList(raw: unknown, max = 64): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    .map((id) => id.trim().slice(0, 64))
+    .slice(0, max);
+}
+
+function sanitizeContentToggles(raw: unknown): GamePackContentToggles {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<GamePackContentToggles>;
+  return {
+    tanks: obj.tanks !== false,
+    shapes: obj.shapes !== false,
+    types: obj.types !== false,
+    upgrades: obj.upgrades !== false,
+  };
+}
+
+function sanitizePackMetaList(raw: unknown): LobbyPackRequirement[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LobbyPackRequirement[] = [];
+  for (const item of raw.slice(0, 16)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<LobbyPackRequirement>;
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 48) : '';
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 48) : '';
+    if (!id || !name) continue;
+    const version = Number.isFinite(Number(obj.version)) ? Math.max(1, Math.round(Number(obj.version))) : 1;
+    const tankCount = Number.isFinite(Number(obj.tankCount)) ? Math.max(0, Math.round(Number(obj.tankCount))) : 0;
+    const shapeCount = Number.isFinite(Number(obj.shapeCount)) ? Math.max(0, Math.round(Number(obj.shapeCount))) : 0;
+    const typeCount = Number.isFinite(Number(obj.typeCount)) ? Math.max(0, Math.round(Number(obj.typeCount))) : 0;
+    out.push({ id, name, version, tankCount, shapeCount, typeCount, isGamePack: Boolean(obj.isGamePack) });
+  }
+  return out;
+}
+
 function createArenaConfigFromLobby(settings: LobbySettings): ArenaConfig {
   const dim = mapSizeToDimensions(settings.mapSize);
-  const botCount = Number.isFinite(Number(settings.botCount))
+  const botCount = !ENV_ENABLE_BOTS
+    ? 0
+    : Number.isFinite(Number(settings.botCount))
     ? Math.max(0, Math.min(20, Math.round(Number(settings.botCount))))
     : (settings.mode === 'sandbox' ? DEFAULT_BOT_COUNTS.sandbox : DEFAULT_BOT_COUNTS.fallback);
   const noCheats = Boolean(settings.noCheats || FORCE_NO_CHEATS);
-  // Custom tanks are strictly restricted to Sandbox mode and disabled in No Cheats lobbies
-  const allowCustomTanks = !noCheats && settings.mode === 'sandbox' && Boolean(settings.allowCustomTanks);
+  // Custom tanks are allowed in ALL non-NoCheats custom lobbies (FFA, Team, Sandbox, Local Hosted)
+  const allowCustomTanks = !noCheats && ENV_ENABLE_CUSTOM_TANKS && Boolean(settings.allowCustomTanks);
   const activeTanks = allowCustomTanks ? (settings.activePackTanks ?? []) : [];
+  const contentEnabled = sanitizeContentToggles(settings.activeContentEnabled);
+  const activeShapes = !noCheats && contentEnabled.shapes ? (settings.activePackShapes ?? []) : [];
+  const activeTypes = !noCheats && contentEnabled.types ? (settings.activePackTypes ?? []) : [];
+  const deletedShapeIds = !noCheats && contentEnabled.shapes ? (settings.activeDeletedShapeIds ?? []) : [];
+  const deletedTankIds = !noCheats && contentEnabled.tanks ? (settings.activeDeletedTankIds ?? []) : [];
   const capDisabled = !noCheats && settings.mode === 'sandbox' && settings.levelCapEnabled === false;
   const configuredLimit = Math.max(
     15,
-    Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(settings.configuredLevelLimit ?? settings.maxLevel ?? DEFAULT_CONFIGURED_LEVEL_LIMIT)),
+    Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(settings.configuredLevelLimit ?? settings.maxLevel ?? ENV_DEFAULT_LEVEL_LIMIT)),
   );
   const limitState = computeEffectiveLevelLimit(
     capDisabled ? HARD_MAX_PLAYER_LEVEL : configuredLimit,
@@ -123,6 +230,7 @@ function createArenaConfigFromLobby(settings: LobbySettings): ArenaConfig {
     HARD_MAX_PLAYER_LEVEL,
   );
   const packMeta = computePackServerMetadata(null, activeTanks);
+  const hasPackContent = packMeta.hasCustomTanks || activeShapes.length > 0 || activeTypes.length > 0;
   return {
     mode: settings.mode,
     width: dim,
@@ -130,7 +238,7 @@ function createArenaConfigFromLobby(settings: LobbySettings): ArenaConfig {
     xpMultiplier: Math.max(0.25, Math.min(10, settings.xpMultiplier || 1)),
     shapeDensity: Math.max(0.25, Math.min(3, settings.shapeSpawnRate || 1)),
     shapePreset: settings.shapePreset ?? 'standard',
-    rareShapeMultiplier: Math.max(0, Math.min(4, Number(settings.rareShapeMultiplier) || 1)),
+    rareShapeMultiplier: Math.max(0, Math.min(10, Number(settings.rareShapeMultiplier) || 1)),
     botCount,
     botDifficulty: 'normal',
     bossEnabled: Boolean(settings.bossSpawn),
@@ -148,9 +256,18 @@ function createArenaConfigFromLobby(settings: LobbySettings): ArenaConfig {
     highestRequiredCustomLevel: limitState.highestRequiredCustomLevel,
     levelCapEnabled: noCheats ? true : settings.levelCapEnabled !== false,
     instantMaxLevel: !noCheats && settings.mode === 'sandbox' && Boolean(settings.instantMaxLevel),
-    activePackId: packMeta.hasCustomTanks ? (settings.activePackId ?? null) : null,
-    activePackName: packMeta.hasCustomTanks ? (settings.activePackName ?? null) : null,
+    infiniteLevels: !noCheats && Boolean(settings.infiniteLevels),
+    activePackId: hasPackContent ? (settings.activePackId ?? null) : null,
+    activePackName: hasPackContent ? (settings.activePackName ?? null) : null,
+    activePackIds: hasPackContent ? (settings.activePackIds ?? []) : [],
+    activePackTanks: packMeta.hasCustomTanks ? activeTanks : [],
+    activePackShapes: activeShapes,
+    activePackTypes: activeTypes,
+    activeDeletedShapeIds: deletedShapeIds,
+    activeDeletedTankIds: deletedTankIds,
+    activeContentEnabled: contentEnabled,
     customTankCount: packMeta.customTankCount,
+    customShapeCount: activeShapes.filter((s) => !s.replacesStockKind).length,
     hasCustomTanks: packMeta.hasCustomTanks,
   };
 }
@@ -161,18 +278,22 @@ function createRoom(
   ownerName: string,
   isOfficial = false,
   autoStart = false,
+  ownerIdHash?: string,
 ): GameRoom {
   const id = isOfficial ? `official_${nextRoomSeq++}` : `lobby_${nextRoomSeq++}`;
   const arenaConfig = createArenaConfigFromLobby(settings);
   const engine = new GameEngine(arenaConfig, {}, true);
-  if (arenaConfig.allowCustomTanks && settings.activePackTanks?.length) {
-    engine.setActiveCustomTanks(
-      settings.activePackTanks,
-      settings.activePackId ?? null,
-      settings.activePackName ?? null,
-      arenaConfig.configuredLevelLimit,
-    );
-  }
+  engine.setActiveGamePackContent({
+    tanks: arenaConfig.allowCustomTanks ? (settings.activePackTanks ?? []) : [],
+    shapes: arenaConfig.activePackShapes ?? [],
+    types: arenaConfig.activePackTypes ?? [],
+    deletedStockShapeIds: arenaConfig.activeDeletedShapeIds ?? [],
+    deletedStockTankIds: arenaConfig.activeDeletedTankIds ?? [],
+    contentEnabled: arenaConfig.activeContentEnabled ?? DEFAULT_CONTENT_TOGGLES,
+    packId: arenaConfig.activePackId ?? null,
+    packName: arenaConfig.activePackName ?? null,
+    configuredLevelLimit: arenaConfig.configuredLevelLimit,
+  });
   if (autoStart) {
     engine.initializeWorld(true);
   }
@@ -182,6 +303,7 @@ function createRoom(
     status: autoStart ? 'playing' : 'waiting',
     locked: false,
     ownerId,
+    ownerIdHash,
     ownerName,
     adminIds: new Set<string>(),
     bannedEntries: new Map<string, BannedEntry>(),
@@ -343,6 +465,7 @@ function emitLobbyState(room: GameRoom): void {
     autoExpandedLevelLimit: room.engine.autoExpandedLevelLimit,
     highestRequiredCustomLevel: room.engine.highestRequiredCustomLevel,
     maxLevel: room.engine.effectiveLevelLimit,
+    infiniteLevels: !room.settings.noCheats && !FORCE_NO_CHEATS && Boolean(room.engine.config.infiniteLevels),
     activePackId: room.engine.activePackId,
     activePackName: room.engine.activePackName,
   };
@@ -371,7 +494,7 @@ function spawnClientTankInRoom(client: ConnectedClient, room: GameRoom): void {
     room.engine.tanks.splice(existingIdx, 1);
   }
   const noCheats = Boolean(room.settings.noCheats || FORCE_NO_CHEATS);
-  const allowCustom = !noCheats && room.settings.mode === 'sandbox' && room.settings.allowCustomTanks;
+  const allowCustom = !noCheats && ENV_ENABLE_CUSTOM_TANKS && Boolean(room.settings.allowCustomTanks);
   const carryOver =
     room.settings.mode !== 'test_arena' && (client.lastMatchXp || client.lastMatchLevel)
       ? {
@@ -426,16 +549,22 @@ function leaveCurrentRoom(client: ConnectedClient): void {
 
 function sanitizeLobbySettings(raw: unknown): LobbySettings {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<LobbySettings>;
-  const mode = r.mode === 'two_teams' || r.mode === 'four_teams' || r.mode === 'sandbox' ? r.mode : 'ffa';
+  const mode = r.mode === 'two_teams' || r.mode === 'four_teams' || r.mode === 'sandbox' || r.mode === 'ffa'
+    ? r.mode
+    : ENV_DEFAULT_GAME_MODE;
   const mapSize = r.mapSize === 'small' || r.mapSize === 'large' ? r.mapSize : 'medium';
   const validColors: TeamColorId[] = ['red', 'blue', 'green', 'purple', 'yellow', 'orange', 'cyan', 'pink', 'white', 'black'];
   const teamColors = Array.isArray(r.teamColors)
     ? r.teamColors.filter((c): c is TeamColorId => validColors.includes(c))
     : ['red', 'blue', 'green', 'purple'] as TeamColorId[];
 
-  const defaultBotCount = mode === 'sandbox' ? DEFAULT_BOT_COUNTS.sandbox : DEFAULT_BOT_COUNTS.fallback;
+  const defaultBotCount = !ENV_ENABLE_BOTS
+    ? 0
+    : mode === 'sandbox' ? DEFAULT_BOT_COUNTS.sandbox : DEFAULT_BOT_COUNTS.fallback;
   const rawBotCount = Number(r.botCount);
-  const botCount = Number.isFinite(rawBotCount)
+  const botCount = !ENV_ENABLE_BOTS
+    ? 0
+    : Number.isFinite(rawBotCount)
     ? Math.max(0, Math.min(20, Math.round(rawBotCount)))
     : defaultBotCount;
 
@@ -445,23 +574,34 @@ function sanitizeLobbySettings(raw: unknown): LobbySettings {
     : 'standard';
 
   const noCheats = Boolean(r.noCheats || FORCE_NO_CHEATS);
-  const allowCustomTanks = !noCheats && mode === 'sandbox' && r.allowCustomTanks !== false;
-  const activePackTanks = allowCustomTanks ? sanitizeCustomTankList(r.activePackTanks) : [];
+  // Allow custom tanks & Game Packs in ALL non-NoCheats custom lobbies (FFA, 2 Teams, 4 Teams, Sandbox, Local Hosted)
+  const allowCustomTanks = !noCheats && ENV_ENABLE_CUSTOM_TANKS && Boolean(r.allowCustomTanks);
+  const activeContentEnabled = sanitizeContentToggles(r.activeContentEnabled);
+  const activePackTanks = allowCustomTanks && activeContentEnabled.tanks ? sanitizeCustomTankList(r.activePackTanks) : [];
+  const activePackShapes = !noCheats && activeContentEnabled.shapes ? sanitizeCustomShapeList(r.activePackShapes) : [];
+  const activePackTypes = !noCheats && activeContentEnabled.types ? sanitizeShapeTypeList(r.activePackTypes) : [];
+  const activeDeletedShapeIds = !noCheats && activeContentEnabled.shapes ? sanitizeIdList(r.activeDeletedShapeIds) : [];
+  const activeDeletedTankIds = !noCheats && activeContentEnabled.tanks ? sanitizeIdList(r.activeDeletedTankIds) : [];
+  const activePackMeta = !noCheats ? sanitizePackMetaList(r.activePackMeta) : [];
+  const activePackIds = !noCheats && Array.isArray(r.activePackIds)
+    ? r.activePackIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 16)
+    : [];
   const rawConfigured = Number(r.configuredLevelLimit ?? r.maxLevel);
   const configuredLevelLimit = Number.isFinite(rawConfigured)
     ? Math.max(15, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(rawConfigured)))
-    : DEFAULT_CONFIGURED_LEVEL_LIMIT;
+    : ENV_DEFAULT_LEVEL_LIMIT;
   const limitState = computeEffectiveLevelLimit(
     !noCheats && mode === 'sandbox' && r.levelCapEnabled === false ? HARD_MAX_PLAYER_LEVEL : configuredLevelLimit,
     activePackTanks,
     HARD_MAX_PLAYER_LEVEL,
   );
   const packMeta = computePackServerMetadata(null, activePackTanks);
+  const hasPackContent = packMeta.hasCustomTanks || activePackShapes.length > 0 || activePackTypes.length > 0;
 
   return {
     name: typeof r.name === 'string' && r.name.trim() ? r.name.trim().slice(0, 36) : 'Custom Room',
     mode,
-    maxPlayers: Math.max(2, Math.min(40, Number(r.maxPlayers) || 16)),
+    maxPlayers: Math.max(2, Math.min(ENV_MAX_PLAYERS, Number(r.maxPlayers) || Math.min(16, ENV_MAX_PLAYERS))),
     hasPassword: Boolean(r.hasPassword && typeof r.password === 'string' && r.password.trim()),
     password: typeof r.password === 'string' ? r.password.trim().slice(0, 32) : undefined,
     mapSize,
@@ -469,12 +609,11 @@ function sanitizeLobbySettings(raw: unknown): LobbySettings {
     shapeSpawnRate: Math.max(0.5, Math.min(2.5, Number(r.shapeSpawnRate) || 1)),
     shapePreset,
     rareShapeMultiplier: Number.isFinite(Number(r.rareShapeMultiplier))
-      ? Math.max(0, Math.min(4, Number(r.rareShapeMultiplier)))
+      ? Math.max(0, Math.min(10, Number(r.rareShapeMultiplier)))
       : 1,
     botCount,
     bossSpawn: Boolean(r.bossSpawn),
     friendlyFire: Boolean(r.friendlyFire),
-    // Custom tanks are strictly restricted to Sandbox mode and disabled in No Cheats lobbies
     allowCustomTanks,
     allowAdminMode: !noCheats && r.allowAdminMode !== false,
     noCheats,
@@ -485,9 +624,17 @@ function sanitizeLobbySettings(raw: unknown): LobbySettings {
     highestRequiredCustomLevel: limitState.highestRequiredCustomLevel,
     levelCapEnabled: noCheats ? true : r.levelCapEnabled !== false,
     instantMaxLevel: !noCheats && mode === 'sandbox' && Boolean(r.instantMaxLevel),
-    activePackId: packMeta.hasCustomTanks && typeof r.activePackId === 'string' ? r.activePackId.slice(0, 48) : null,
-    activePackName: packMeta.hasCustomTanks && typeof r.activePackName === 'string' ? r.activePackName.slice(0, 48) : null,
+    infiniteLevels: !noCheats && Boolean(r.infiniteLevels),
+    activePackId: hasPackContent && typeof r.activePackId === 'string' ? r.activePackId.slice(0, 48) : null,
+    activePackName: hasPackContent && typeof r.activePackName === 'string' ? r.activePackName.slice(0, 48) : null,
+    activePackIds: hasPackContent ? activePackIds : [],
+    activePackMeta: hasPackContent ? activePackMeta : [],
     activePackTanks,
+    activePackShapes,
+    activePackTypes,
+    activeDeletedShapeIds,
+    activeDeletedTankIds,
+    activeContentEnabled,
     teamBalancing: r.teamBalancing !== false,
     isPublic: r.isPublic !== false,
     region: typeof r.region === 'string' && r.region.trim() ? r.region.trim().slice(0, 20) : 'US-East',
@@ -497,10 +644,79 @@ function sanitizeLobbySettings(raw: unknown): LobbySettings {
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, rooms: rooms.size, clients: clients.size });
+  });
+
+  // Safe User ID status endpoint — returns booleans only, never exposes any raw User ID
+  app.get('/api/user-id/status', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getUserIdStatus(req));
+  });
+
+  // Issues a cryptographically random 40-char alphanumeric User ID strictly in an HttpOnly cookie.
+  // Never returns the ID in the response body or exposes it to client-side JavaScript.
+  app.post('/api/user-id/init', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!verifyOriginForCsrf(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const localMode = isLocalModeRequest(req);
+    const overrideActive = isLocalUserIdCheckDisabled();
+    if (localMode || overrideActive) {
+      // Keep standalone local-mode storage separate from website cookies
+      getOrCreateLocalStandaloneUserId();
+      res.json({
+        ok: true,
+        enabled: false,
+        localMode,
+        overrideActive,
+        hasSession: false,
+        cookieScope: 'local-standalone',
+      });
+      return;
+    }
+    let userId = readUserIdCookie(req);
+    if (!userId) {
+      userId = generateSecureUserId();
+      issueUserIdCookie(res, req, userId);
+    }
+    res.json({
+      ok: true,
+      enabled: true,
+      localMode: false,
+      overrideActive: false,
+      hasSession: true,
+      cookieScope: 'website-httponly',
+    });
+  });
+
+  // Server-side ownership verification using HMAC-SHA256 digest (ignores any raw client-supplied userId)
+  app.post('/api/ownership/verify', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!verifyOriginForCsrf(req)) {
+      res.status(403).json({ ok: false, isOwner: false, error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const roomId = typeof req.body?.roomId === 'string' ? req.body.roomId.trim() : '';
+    const room = roomId ? rooms.get(roomId) : undefined;
+    if (!room) {
+      res.status(404).json({ ok: false, isOwner: false, error: 'Room not found.' });
+      return;
+    }
+    const localMode = isLocalModeRequest(req);
+    const overrideActive = isLocalUserIdCheckDisabled();
+    if (localMode || overrideActive) {
+      res.json({ ok: true, isOwner: true, localBypass: true });
+      return;
+    }
+    const cookieUserId = readUserIdCookie(req);
+    const isOwner = Boolean(cookieUserId && room.ownerIdHash && verifyOwnershipHash(cookieUserId, room.ownerIdHash));
+    res.json({ ok: true, isOwner, localBypass: false });
   });
 
   // Read-only local hosting helper info (exposes no secrets or env values)
@@ -517,10 +733,19 @@ async function startServer(): Promise<void> {
     }
     res.json({
       port: PORT,
+      host: HOST,
+      publicUrl: PUBLIC_URL,
+      wsUrl: WS_URL,
       lanAddresses,
       wsPath: '/ws',
       mode: IS_PROD ? 'production' : 'development',
       noCheatsDefault: FORCE_NO_CHEATS,
+      defaultGameMode: ENV_DEFAULT_GAME_MODE,
+      defaultLevelLimit: ENV_DEFAULT_LEVEL_LIMIT,
+      maxPlayersDefault: ENV_MAX_PLAYERS,
+      enableCustomTanksDefault: ENV_ENABLE_CUSTOM_TANKS,
+      enableBotsDefault: ENV_ENABLE_BOTS,
+      localUserIdCheckDisabled: isLocalUserIdCheckDisabled(),
     });
   });
 
@@ -530,6 +755,7 @@ async function startServer(): Promise<void> {
       if (!room.settings.isPublic && !room.isOfficial) continue;
       // Authoritative CUSTOM tag computed strictly from actual active custom tanks on the server
       const meta = computePackServerMetadata(null, room.engine.customTanks);
+      const customShapeCount = room.engine.customShapes.filter((s) => !s.replacesStockKind).length;
       list.push({
         id: room.id,
         name: room.settings.name,
@@ -547,9 +773,11 @@ async function startServer(): Promise<void> {
         ownerName: room.ownerName,
         isOfficial: room.isOfficial,
         hasCustomTanks: meta.hasCustomTanks,
-        activePackId: meta.hasCustomTanks ? room.engine.activePackId : null,
-        activePackName: meta.hasCustomTanks ? room.engine.activePackName : null,
+        activePackId: (meta.hasCustomTanks || customShapeCount > 0) ? room.engine.activePackId : null,
+        activePackName: (meta.hasCustomTanks || customShapeCount > 0) ? room.engine.activePackName : null,
+        activePackMeta: (meta.hasCustomTanks || customShapeCount > 0) ? (room.settings.activePackMeta ?? []) : [],
         customTankCount: meta.customTankCount,
+        customShapeCount,
         configuredLevelLimit: room.engine.configuredLevelLimit,
         effectiveLevelLimit: room.engine.effectiveLevelLimit,
       });
@@ -600,11 +828,14 @@ async function startServer(): Promise<void> {
         const playerName = typeof msg.playerName === 'string' ? msg.playerName.trim().slice(0, 20) : 'Host';
         client.name = playerName || 'Host';
         const settings = sanitizeLobbySettings(msg.settings);
-        const room = createRoom(settings, client.id, client.name, false, false);
+        // Derive ownership digest strictly from the HttpOnly cookie on the WS upgrade request
+        const ownerCookieUid = !isLocalModeRequest(req) ? readUserIdCookie(req) : null;
+        const ownerIdHash = ownerCookieUid ? hashUserIdForOwnership(ownerCookieUid) : undefined;
+        const room = createRoom(settings, client.id, client.name, false, false, ownerIdHash);
         client.roomId = room.id;
         client.teamColor = settings.teamColors[0] ?? 'blue';
         if (typeof msg.tankId === 'string') client.desiredTankId = msg.tankId;
-        if (msg.customConfig && settings.mode === 'sandbox' && settings.allowCustomTanks) {
+        if (msg.customConfig && settings.allowCustomTanks && !settings.noCheats) {
           const check = validateAndSanitizeTankConfig(msg.customConfig);
           if (check.valid && check.config) client.customConfig = check.config;
         } else {
@@ -657,11 +888,29 @@ async function startServer(): Promise<void> {
         if (validColors.includes(msg.teamColor as TeamColorId)) {
           client.teamColor = msg.teamColor as TeamColorId;
         }
-        if (msg.customConfig && room.settings.mode === 'sandbox' && room.settings.allowCustomTanks) {
+        if (msg.customConfig && room.settings.allowCustomTanks && !room.settings.noCheats) {
           const check = validateAndSanitizeTankConfig(msg.customConfig);
           if (check.valid && check.config) client.customConfig = check.config;
         } else {
           client.customConfig = undefined;
+        }
+
+        // Check client pack compatibility & notify if required packs are missing/outdated (while still syncing server tanks)
+        const requiredPacks = room.settings.activePackMeta ?? [];
+        if (requiredPacks.length > 0 && msg.clientPackVersions && typeof msg.clientPackVersions === 'object') {
+          const versions = msg.clientPackVersions as Record<string, unknown>;
+          const missing: Array<{ id: string; name: string; version: number; reason: string }> = [];
+          for (const reqPack of requiredPacks) {
+            const clientVer = Number(versions[reqPack.id]);
+            if (!Number.isFinite(clientVer)) {
+              missing.push({ id: reqPack.id, name: reqPack.name, version: reqPack.version, reason: 'missing' });
+            } else if (clientVer < reqPack.version) {
+              missing.push({ id: reqPack.id, name: reqPack.name, version: reqPack.version, reason: 'outdated' });
+            }
+          }
+          if (missing.length > 0) {
+            sendJson(ws, { type: 'missing_pack', packs: missing });
+          }
         }
 
         client.roomId = room.id;
@@ -676,6 +925,11 @@ async function startServer(): Promise<void> {
             myTankId: client.tankId,
             isAdmin: isRoomAdmin(room, client.id),
             isOwner: room.ownerId === client.id,
+            activePackTanks: room.engine.customTanks,
+            activePackShapes: room.engine.customShapes,
+            activePackTypes: room.engine.shapeTypes,
+            activeDeletedShapeIds: room.engine.deletedShapeIds,
+            activeContentEnabled: room.engine.contentEnabled,
           });
         }
         emitLobbyState(room);
@@ -694,17 +948,28 @@ async function startServer(): Promise<void> {
         const now = Date.now();
         if (now - client.lastChatTime < 350) return;
         client.lastChatTime = now;
-        const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 140) : '';
+        const text = typeof msg.text === 'string' ? msg.text.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
         if (!text) return;
+        const isTeamMode = room.settings.mode === 'two_teams' || room.settings.mode === 'four_teams';
+        const channel: 'all' | 'team' = isTeamMode && msg.channel === 'team' ? 'team' : 'all';
         const chatMsg: ChatMessage = {
           id: `chat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           sender: client.name,
           teamColor: client.teamColor,
           text,
           timestamp: now,
+          channel,
         };
-        room.chat = [...room.chat.slice(-40), chatMsg];
-        broadcastRoom(room, { type: 'chat_message', message: chatMsg });
+        if (channel === 'team') {
+          for (const c of room.clients.values()) {
+            if (c.teamColor === client.teamColor && c.ws.readyState === WebSocket.OPEN) {
+              sendJson(c.ws, { type: 'chat_message', message: chatMsg });
+            }
+          }
+        } else {
+          room.chat = [...room.chat.slice(-40), chatMsg];
+          broadcastRoom(room, { type: 'chat_message', message: chatMsg });
+        }
         return;
       }
 
@@ -712,6 +977,17 @@ async function startServer(): Promise<void> {
       if (msgType === 'start_game' && room.ownerId === client.id) {
         room.status = 'playing';
         room.engine.config = createArenaConfigFromLobby(room.settings);
+        room.engine.setActiveGamePackContent({
+          tanks: room.engine.config.allowCustomTanks ? (room.settings.activePackTanks ?? []) : [],
+          shapes: room.engine.config.activePackShapes ?? [],
+          types: room.engine.config.activePackTypes ?? [],
+          deletedStockShapeIds: room.engine.config.activeDeletedShapeIds ?? [],
+          deletedStockTankIds: room.engine.config.activeDeletedTankIds ?? [],
+          contentEnabled: room.engine.config.activeContentEnabled ?? DEFAULT_CONTENT_TOGGLES,
+          packId: room.engine.config.activePackId ?? null,
+          packName: room.engine.config.activePackName ?? null,
+          configuredLevelLimit: room.engine.config.configuredLevelLimit,
+        });
         room.engine.initializeWorld(true);
         for (const c of room.clients.values()) {
           spawnClientTankInRoom(c, room);
@@ -722,6 +998,11 @@ async function startServer(): Promise<void> {
             myTankId: c.tankId,
             isAdmin: isRoomAdmin(room, c.id),
             isOwner: room.ownerId === c.id,
+            activePackTanks: room.engine.customTanks,
+            activePackShapes: room.engine.customShapes,
+            activePackTypes: room.engine.shapeTypes,
+            activeDeletedShapeIds: room.engine.deletedShapeIds,
+            activeContentEnabled: room.engine.contentEnabled,
           });
         }
         emitLobbyState(room);
@@ -820,12 +1101,17 @@ async function startServer(): Promise<void> {
       if (msgType === 'update_settings' && room.ownerId === client.id) {
         room.settings = sanitizeLobbySettings(msg.settings);
         room.engine.config = createArenaConfigFromLobby(room.settings);
-        room.engine.setActiveCustomTanks(
-          room.settings.allowCustomTanks ? (room.settings.activePackTanks ?? []) : [],
-          room.settings.activePackId ?? null,
-          room.settings.activePackName ?? null,
-          room.settings.configuredLevelLimit,
-        );
+        room.engine.setActiveGamePackContent({
+          tanks: room.engine.config.allowCustomTanks ? (room.settings.activePackTanks ?? []) : [],
+          shapes: room.engine.config.activePackShapes ?? [],
+          types: room.engine.config.activePackTypes ?? [],
+          deletedStockShapeIds: room.engine.config.activeDeletedShapeIds ?? [],
+          deletedStockTankIds: room.engine.config.activeDeletedTankIds ?? [],
+          contentEnabled: room.engine.config.activeContentEnabled ?? DEFAULT_CONTENT_TOGGLES,
+          packId: room.settings.activePackId ?? null,
+          packName: room.settings.activePackName ?? null,
+          configuredLevelLimit: room.settings.configuredLevelLimit,
+        });
         if (room.status === 'playing') {
           room.engine.setBotCount(room.settings.botCount);
         }
@@ -833,18 +1119,40 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (msgType === 'update_lobby_pack' && isRoomAdmin(room, client.id) && room.settings.mode === 'sandbox') {
-        if (room.settings.noCheats || FORCE_NO_CHEATS) {
-          sendJson(ws, { type: 'error', message: 'Cheats and custom packs are disabled in this No Cheats lobby.' });
+      if (msgType === 'update_lobby_pack' && isRoomAdmin(room, client.id)) {
+        if (room.settings.noCheats || FORCE_NO_CHEATS || !ENV_ENABLE_CUSTOM_TANKS) {
+          sendJson(ws, { type: 'error', message: 'Cheats and custom packs are disabled in this lobby.' });
           return;
         }
-        const sanitized = sanitizeCustomTankList(msg.tanks);
+        const sanitizedTanks = sanitizeCustomTankList(msg.tanks);
+        const sanitizedShapes = sanitizeCustomShapeList(msg.shapes);
+        const sanitizedTypes = sanitizeShapeTypeList(msg.types);
+        const deletedShapeIds = sanitizeIdList(msg.deletedStockShapeIds);
+        const deletedTankIds = sanitizeIdList(msg.deletedStockTankIds);
+        const contentEnabled = sanitizeContentToggles(msg.contentEnabled);
         const packId = typeof msg.packId === 'string' && msg.packId.trim() ? msg.packId.trim().slice(0, 48) : null;
         const packName = typeof msg.packName === 'string' && msg.packName.trim() ? msg.packName.trim().slice(0, 48) : null;
-        room.settings.activePackTanks = sanitized;
-        room.settings.activePackId = sanitized.length > 0 ? packId : null;
-        room.settings.activePackName = sanitized.length > 0 ? packName : null;
-        room.engine.setActiveCustomTanks(sanitized, room.settings.activePackId, room.settings.activePackName);
+        const hasAnyContent = sanitizedTanks.length > 0 || sanitizedShapes.length > 0 || sanitizedTypes.length > 0;
+        room.settings.allowCustomTanks = sanitizedTanks.length > 0 && contentEnabled.tanks;
+        room.settings.activePackTanks = contentEnabled.tanks ? sanitizedTanks : [];
+        room.settings.activePackShapes = contentEnabled.shapes ? sanitizedShapes : [];
+        room.settings.activePackTypes = contentEnabled.types ? sanitizedTypes : [];
+        room.settings.activeDeletedShapeIds = contentEnabled.shapes ? deletedShapeIds : [];
+        room.settings.activeDeletedTankIds = contentEnabled.tanks ? deletedTankIds : [];
+        room.settings.activeContentEnabled = contentEnabled;
+        room.settings.activePackId = hasAnyContent ? packId : null;
+        room.settings.activePackName = hasAnyContent ? packName : null;
+        room.engine.config.allowCustomTanks = room.settings.allowCustomTanks;
+        room.engine.setActiveGamePackContent({
+          tanks: room.settings.activePackTanks,
+          shapes: room.settings.activePackShapes,
+          types: room.settings.activePackTypes,
+          deletedStockShapeIds: room.settings.activeDeletedShapeIds,
+          deletedStockTankIds: room.settings.activeDeletedTankIds,
+          contentEnabled,
+          packId: room.settings.activePackId,
+          packName: room.settings.activePackName,
+        });
         emitLobbyState(room);
         if (room.status === 'playing') {
           broadcastRoom(room, { type: 'snapshot', snapshot: room.engine.serializeSnapshot() });
@@ -858,23 +1166,27 @@ async function startServer(): Promise<void> {
           return;
         }
         const rawCap = Number(msg.configuredLevelLimit);
-        if (Number.isFinite(rawCap)) {
-          const clamped = Math.max(15, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(rawCap)));
-          room.settings.configuredLevelLimit = clamped;
-          if (typeof msg.levelCapEnabled === 'boolean') {
-            room.settings.levelCapEnabled = msg.levelCapEnabled;
-            room.engine.config.levelCapEnabled = msg.levelCapEnabled;
-          }
-          if (typeof msg.instantMaxLevel === 'boolean') {
-            room.settings.instantMaxLevel = msg.instantMaxLevel;
-            room.engine.config.instantMaxLevel = msg.instantMaxLevel;
-          }
-          room.engine.recalculateLevelLimits(clamped);
-          room.settings.maxLevel = room.engine.effectiveLevelLimit;
-          emitLobbyState(room);
-          if (room.status === 'playing') {
-            broadcastRoom(room, { type: 'snapshot', snapshot: room.engine.serializeSnapshot() });
-          }
+        const clamped = Number.isFinite(rawCap)
+          ? Math.max(15, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(rawCap)))
+          : room.settings.configuredLevelLimit ?? room.engine.configuredLevelLimit;
+        room.settings.configuredLevelLimit = clamped;
+        if (typeof msg.levelCapEnabled === 'boolean') {
+          room.settings.levelCapEnabled = msg.levelCapEnabled;
+          room.engine.config.levelCapEnabled = msg.levelCapEnabled;
+        }
+        if (typeof msg.instantMaxLevel === 'boolean') {
+          room.settings.instantMaxLevel = msg.instantMaxLevel;
+          room.engine.config.instantMaxLevel = msg.instantMaxLevel;
+        }
+        if (typeof msg.infiniteLevels === 'boolean') {
+          room.settings.infiniteLevels = msg.infiniteLevels;
+          room.engine.config.infiniteLevels = msg.infiniteLevels;
+        }
+        room.engine.recalculateLevelLimits(clamped);
+        room.settings.maxLevel = room.engine.effectiveLevelLimit;
+        emitLobbyState(room);
+        if (room.status === 'playing') {
+          broadcastRoom(room, { type: 'snapshot', snapshot: room.engine.serializeSnapshot() });
         }
         return;
       }
@@ -903,29 +1215,47 @@ async function startServer(): Promise<void> {
         const action = typeof msg.action === 'string' ? msg.action : '';
         const actorTank = room.engine.tanks.find((t) => t.id === client.tankId);
         if (action === 'set_level' && actorTank) {
-          const lv = Math.max(1, Math.min(room.engine.effectiveLevelLimit, Math.round(Number(msg.level) || 1)));
+          const allowInf = !room.settings.noCheats && !FORCE_NO_CHEATS && Boolean(room.engine.config.infiniteLevels);
+          const maxAllowed = allowInf ? 1_000_000 : room.engine.effectiveLevelLimit;
+          const lv = Math.max(1, Math.min(maxAllowed, Math.round(Number(msg.level) || 1)));
           setTankLevelDirectly(
             actorTank,
             lv,
             getTankClass(actorTank.classId, room.engine.customTanks, actorTank.customConfig),
             room.engine.effectiveLevelLimit,
+            allowInf,
           );
         } else if (action === 'max_stats' && actorTank) {
           const cls = getTankClass(actorTank.classId, room.engine.customTanks, actorTank.customConfig);
-          const defs = cls.isHealer ? HEALER_STAT_DEFINITIONS : STAT_DEFINITIONS;
-          actorTank.upgradePoints = 56;
+          const defs = getActiveStatDefinitions(cls);
+          actorTank.upgradePoints = 120;
           for (const def of defs) {
-            while (actorTank.stats[def.key] < 7) upgradeTankStat(actorTank, def.key, cls);
+            const cap = getStatCapForTank(cls, def.key);
+            while (actorTank.stats[def.key] < cap) upgradeTankStat(actorTank, def.key, cls);
           }
         } else if (action === 'evolve_tank' && actorTank && typeof msg.classId === 'string') {
           room.engine.evolvePlayerTank(actorTank.id, msg.classId, true);
         } else if (action === 'spawn_shape') {
           const kind = msg.kind as ShapeKind;
+          const forcedTypeId = typeof msg.typeId === 'string' ? (msg.typeId as ShapeTypeId) : undefined;
           if (ALL_SHAPE_KINDS.includes(kind)) {
             room.engine.spawnRandomShape(
               kind,
               (actorTank?.x ?? room.engine.config.width / 2) + 180,
               actorTank?.y ?? room.engine.config.height / 2,
+              forcedTypeId,
+            );
+          }
+        } else if (action === 'spawn_custom_shape') {
+          const shapeId = typeof msg.customShapeId === 'string' ? msg.customShapeId : '';
+          const forcedTypeId = typeof msg.typeId === 'string' ? (msg.typeId as ShapeTypeId) : undefined;
+          const customCfg = room.engine.customShapes.find((s) => s.id === shapeId);
+          if (customCfg) {
+            room.engine.spawnCustomShape(
+              customCfg,
+              (actorTank?.x ?? room.engine.config.width / 2) + 180,
+              actorTank?.y ?? room.engine.config.height / 2,
+              forcedTypeId,
             );
           }
         } else if (action === 'spawn_boss') {
@@ -998,6 +1328,7 @@ async function startServer(): Promise<void> {
           myTankId: client.tankId,
           isAdmin: isRoomAdmin(room, client.id),
           isOwner: room.ownerId === client.id,
+          activePackTanks: room.engine.customTanks,
         });
         return;
       }
@@ -1125,9 +1456,30 @@ async function startServer(): Promise<void> {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Httos.io server listening on http://0.0.0.0:${PORT}`);
+  const httpServer = server.listen(PORT, HOST, () => {
+    console.log(`Httos.io server listening on http://${HOST}:${PORT}`);
+    if (PUBLIC_URL) console.log(`Public URL: ${PUBLIC_URL}`);
   });
+
+  const gracefulShutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down Httos.io server gracefully...`);
+    wss.clients.forEach((ws) => {
+      try {
+        ws.close(1001, 'Server shutting down');
+      } catch {
+        // ignore
+      }
+    });
+    wss.close(() => {
+      httpServer.close(() => {
+        process.exit(0);
+      });
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

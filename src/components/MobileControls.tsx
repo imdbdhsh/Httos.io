@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { DEFAULT_MOBILE_LAYOUT } from '../game/constants.ts';
 import type { ControlSettings } from '../types/game.ts';
 
 interface MobileControlsProps {
@@ -26,8 +27,13 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
   const [moveKnob, setMoveKnob] = useState({ x: 0, y: 0, active: false });
   const [aimKnob, setAimKnob] = useState({ x: 0, y: 0, active: false });
 
-  const joySize = controls.mobileJoystickSize;
-  const maxOffset = joySize * 0.38;
+  const layout = controls.mobileLayout ?? DEFAULT_MOBILE_LAYOUT;
+  const movePlace = layout.moveJoystick ?? DEFAULT_MOBILE_LAYOUT.moveJoystick;
+  const aimPlace = layout.aimJoystick ?? DEFAULT_MOBILE_LAYOUT.aimJoystick;
+  const autoAltPlace = layout.autoAltButtons ?? DEFAULT_MOBILE_LAYOUT.autoAltButtons;
+
+  const moveJoySize = Math.round(controls.mobileJoystickSize * movePlace.scale);
+  const aimJoySize = Math.round(controls.mobileJoystickSize * aimPlace.scale);
   const sens = controls.mobileTouchSensitivity;
 
   const updateStick = (
@@ -35,6 +41,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
     clientX: number,
     clientY: number,
     isMove: boolean,
+    maxOffset: number,
   ) => {
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -68,21 +75,27 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
       <div
         ref={moveRef}
         aria-label="Movement Joystick"
-        className="pointer-events-auto absolute bottom-20 left-4 sm:bottom-8 sm:left-6 rounded-full border-2 border-slate-500/60 bg-white/55 dark:bg-slate-900/55 flex items-center justify-center touch-none backdrop-blur-xs"
-        style={{ width: joySize, height: joySize }}
+        data-testid="mobile-move-joystick"
+        className="pointer-events-auto fixed -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-slate-500/60 bg-white/55 dark:bg-slate-900/55 flex items-center justify-center touch-none backdrop-blur-xs"
+        style={{
+          left: `${movePlace.x}%`,
+          top: `${movePlace.y}%`,
+          width: moveJoySize,
+          height: moveJoySize,
+        }}
         onTouchStart={(e) => {
           e.preventDefault();
           const t = e.changedTouches[0];
           if (!t) return;
           moveTouchId.current = t.identifier;
-          updateStick(moveRef.current, t.clientX, t.clientY, true);
+          updateStick(moveRef.current, t.clientX, t.clientY, true, moveJoySize * 0.38);
         }}
         onTouchMove={(e) => {
           e.preventDefault();
           for (let i = 0; i < e.changedTouches.length; i++) {
             const t = e.changedTouches[i];
             if (t.identifier === moveTouchId.current) {
-              updateStick(moveRef.current, t.clientX, t.clientY, true);
+              updateStick(moveRef.current, t.clientX, t.clientY, true, moveJoySize * 0.38);
             }
           }
         }}
@@ -104,93 +117,104 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
         <div
           className={`rounded-full transition-colors ${moveKnob.active ? 'bg-sky-400/80' : 'bg-slate-200/55'}`}
           style={{
-            width: joySize * 0.42,
-            height: joySize * 0.42,
+            width: moveJoySize * 0.42,
+            height: moveJoySize * 0.42,
             transform: `translate3d(${moveKnob.x}px, ${moveKnob.y}px, 0)`,
           }}
         />
       </div>
 
-      {/* Right Aim & Fire Cluster */}
-      <div className="pointer-events-auto absolute bottom-20 right-4 sm:bottom-8 sm:right-6 flex flex-col items-end gap-2.5 touch-none">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleAutoFire}
-            className={`px-3 py-2 rounded-xl text-xs font-bold border transition-colors ${
-              autoFire
-                ? 'bg-emerald-500 border-emerald-400 text-white'
-                : 'bg-white/85 dark:bg-slate-900/75 border-slate-300 dark:border-slate-500/60 text-slate-900 dark:text-slate-100'
-            }`}
-            style={{ transform: `scale(${controls.mobileButtonScale})` }}
-          >
-            AUTO: {autoFire ? 'ON' : 'OFF'}
-          </button>
+      {/* Auto / Alt Fire Buttons */}
+      <div
+        data-testid="mobile-auto-alt"
+        className="pointer-events-auto fixed -translate-x-1/2 -translate-y-1/2 flex items-center gap-2 touch-none"
+        style={{
+          left: `${autoAltPlace.x}%`,
+          top: `${autoAltPlace.y}%`,
+          transform: `translate(-50%, -50%) scale(${autoAltPlace.scale * controls.mobileButtonScale})`,
+        }}
+      >
+        <button
+          type="button"
+          onClick={onToggleAutoFire}
+          className={`px-3 py-2 rounded-xl text-xs font-bold border transition-colors whitespace-nowrap ${
+            autoFire
+              ? 'bg-emerald-500 border-emerald-400 text-white'
+              : 'bg-white/85 dark:bg-slate-900/75 border-slate-300 dark:border-slate-500/60 text-slate-900 dark:text-slate-100'
+          }`}
+        >
+          AUTO: {autoFire ? 'ON' : 'OFF'}
+        </button>
 
-          <button
-            type="button"
-            onTouchStart={(e) => {
-              e.preventDefault();
-              onAltFireChange(true);
-            }}
-            onTouchEnd={(e) => {
-              e.preventDefault();
-              onAltFireChange(false);
-            }}
-            onMouseDown={() => onAltFireChange(true)}
-            onMouseUp={() => onAltFireChange(false)}
-            className="px-3 py-2 rounded-xl text-xs font-bold bg-white/85 dark:bg-slate-900/75 border border-slate-300 dark:border-slate-500/60 text-slate-900 dark:text-slate-100 active:bg-amber-500 active:text-slate-950"
-            style={{ transform: `scale(${controls.mobileButtonScale})` }}
-          >
-            ALT
-          </button>
-        </div>
-
-        <div
-          ref={aimRef}
-          aria-label="Aim and Fire Joystick"
-          className="rounded-full border-2 border-rose-500/60 bg-white/55 dark:bg-slate-900/55 flex items-center justify-center touch-none backdrop-blur-xs"
-          style={{ width: joySize, height: joySize }}
+        <button
+          type="button"
           onTouchStart={(e) => {
             e.preventDefault();
-            const t = e.changedTouches[0];
-            if (!t) return;
-            aimTouchId.current = t.identifier;
-            updateStick(aimRef.current, t.clientX, t.clientY, false);
-          }}
-          onTouchMove={(e) => {
-            e.preventDefault();
-            for (let i = 0; i < e.changedTouches.length; i++) {
-              const t = e.changedTouches[i];
-              if (t.identifier === aimTouchId.current) {
-                updateStick(aimRef.current, t.clientX, t.clientY, false);
-              }
-            }
+            onAltFireChange(true);
           }}
           onTouchEnd={(e) => {
-            for (let i = 0; i < e.changedTouches.length; i++) {
-              if (e.changedTouches[i].identifier === aimTouchId.current) {
-                aimTouchId.current = null;
-                setAimKnob({ x: 0, y: 0, active: false });
-                onAimVector(0, 0, false);
-              }
-            }
+            e.preventDefault();
+            onAltFireChange(false);
           }}
-          onTouchCancel={() => {
-            aimTouchId.current = null;
-            setAimKnob({ x: 0, y: 0, active: false });
-            onAimVector(0, 0, false);
-          }}
+          onMouseDown={() => onAltFireChange(true)}
+          onMouseUp={() => onAltFireChange(false)}
+          className="px-3 py-2 rounded-xl text-xs font-bold bg-white/85 dark:bg-slate-900/75 border border-slate-300 dark:border-slate-500/60 text-slate-900 dark:text-slate-100 active:bg-amber-500 active:text-slate-950 whitespace-nowrap"
         >
-          <div
-            className={`rounded-full transition-colors ${aimKnob.active ? 'bg-rose-400/85' : 'bg-rose-200/60'}`}
-            style={{
-              width: joySize * 0.42,
-              height: joySize * 0.42,
-              transform: `translate3d(${aimKnob.x}px, ${aimKnob.y}px, 0)`,
-            }}
-          />
-        </div>
+          ALT
+        </button>
+      </div>
+
+      {/* Right Aim & Fire Joystick */}
+      <div
+        ref={aimRef}
+        aria-label="Aim and Fire Joystick"
+        data-testid="mobile-aim-joystick"
+        className="pointer-events-auto fixed -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-rose-500/60 bg-white/55 dark:bg-slate-900/55 flex items-center justify-center touch-none backdrop-blur-xs"
+        style={{
+          left: `${aimPlace.x}%`,
+          top: `${aimPlace.y}%`,
+          width: aimJoySize,
+          height: aimJoySize,
+        }}
+        onTouchStart={(e) => {
+          e.preventDefault();
+          const t = e.changedTouches[0];
+          if (!t) return;
+          aimTouchId.current = t.identifier;
+          updateStick(aimRef.current, t.clientX, t.clientY, false, aimJoySize * 0.38);
+        }}
+        onTouchMove={(e) => {
+          e.preventDefault();
+          for (let i = 0; i < e.changedTouches.length; i++) {
+            const t = e.changedTouches[i];
+            if (t.identifier === aimTouchId.current) {
+              updateStick(aimRef.current, t.clientX, t.clientY, false, aimJoySize * 0.38);
+            }
+          }
+        }}
+        onTouchEnd={(e) => {
+          for (let i = 0; i < e.changedTouches.length; i++) {
+            if (e.changedTouches[i].identifier === aimTouchId.current) {
+              aimTouchId.current = null;
+              setAimKnob({ x: 0, y: 0, active: false });
+              onAimVector(0, 0, false);
+            }
+          }
+        }}
+        onTouchCancel={() => {
+          aimTouchId.current = null;
+          setAimKnob({ x: 0, y: 0, active: false });
+          onAimVector(0, 0, false);
+        }}
+      >
+        <div
+          className={`rounded-full transition-colors ${aimKnob.active ? 'bg-rose-400/85' : 'bg-rose-200/60'}`}
+          style={{
+            width: aimJoySize * 0.42,
+            height: aimJoySize * 0.42,
+            transform: `translate3d(${aimKnob.x}px, ${aimKnob.y}px, 0)`,
+          }}
+        />
       </div>
     </div>
   );

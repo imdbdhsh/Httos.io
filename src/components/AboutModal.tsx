@@ -21,7 +21,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onBack }) => {
           </button>
           <h1 className="font-display text-xl font-bold">About</h1>
         </div>
-        <span className="font-mono text-xs text-slate-500 dark:text-slate-400">v{GAME_VERSION}</span>
+        <span className="font-mono text-xs text-slate-500 dark:text-slate-400">V{GAME_VERSION}</span>
       </header>
 
       <div className="flex-1 max-w-4xl w-full mx-auto p-4 sm:p-6 flex flex-col gap-5 text-sm text-slate-700 dark:text-slate-300">

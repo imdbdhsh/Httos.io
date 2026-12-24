@@ -32,7 +32,18 @@ import {
   upgradeTankStat,
   xpRequiredForLevel,
 } from './progression.ts';
-import { TANK_CLASSES, getTankClass } from './tanks.ts';
+import {
+  applyShapePlayerKillReward,
+  applyShapeType,
+  buildSpawnableShapeRegistry,
+  claimShapeAccumulatedRewards,
+  computeShapeEffectiveRegenRate,
+  ensureShapeBaseStats,
+  resolveActiveShapeTypes,
+  rollRandomUnit,
+  rollShapeType,
+} from './shapes.ts';
+import { TANK_CLASSES, getStartingTankOptions, getTankClass } from './tanks.ts';
 import type {
   AbilityType,
   AreaEffect,
@@ -42,6 +53,8 @@ import type {
   BossType,
   BotDifficulty,
   BotPersonality,
+  CustomShapeConfig,
+  GamePackContentToggles,
   KillFeedItem,
   LeaderboardEntry,
   ObstacleEntity,
@@ -49,6 +62,9 @@ import type {
   ProjectileEntity,
   ShapeEntity,
   ShapeKind,
+  ShapeTypeConfig,
+  ShapeTypeId,
+  ShapeTypeVisualEffect,
   StatKey,
   TankAbilityConfig,
   TankClassConfig,
@@ -61,7 +77,7 @@ export interface EngineCallbacks {
   onKillFeed?: (item: KillFeedItem) => void;
   onPlayerDeath?: (summary: {
     killerName: string;
-    killerType?: 'bot' | 'player' | 'boss' | 'hazard';
+    killerType?: 'bot' | 'player' | 'boss' | 'shape' | 'hazard';
     score: number;
     level: number;
     xp: number;
@@ -76,6 +92,11 @@ const MAX_PROJECTILES = 850;
 export class GameEngine {
   public config: ArenaConfig;
   public customTanks: TankClassConfig[] = [];
+  public customShapes: CustomShapeConfig[] = [];
+  public shapeTypes: ShapeTypeConfig[] = resolveActiveShapeTypes();
+  public deletedShapeIds: string[] = [];
+  public deletedTankIds: string[] = [];
+  public contentEnabled: GamePackContentToggles = { tanks: true, shapes: true, types: true, upgrades: true };
   public activePackId: string | null = null;
   public activePackName: string | null = null;
   public configuredLevelLimit: number = DEFAULT_CONFIGURED_LEVEL_LIMIT;
@@ -169,7 +190,9 @@ export class GameEngine {
     if (nextConfigured !== undefined && Number.isFinite(nextConfigured)) {
       this.configuredLevelLimit = Math.max(15, Math.min(HARD_MAX_PLAYER_LEVEL, Math.round(nextConfigured)));
     }
-    const allowCustom = this.config.mode === 'sandbox' || this.config.mode === 'test_arena' || Boolean(this.config.allowCustomTanks);
+    const allowCustom =
+      !this.config.noCheats &&
+      (this.config.mode === 'sandbox' || this.config.mode === 'test_arena' || Boolean(this.config.allowCustomTanks));
     const activeCustoms = allowCustom ? this.customTanks : [];
     const capDisabled = this.config.mode === 'sandbox' && this.config.levelCapEnabled === false;
     const computed = computeEffectiveLevelLimit(
@@ -208,6 +231,44 @@ export class GameEngine {
     this.activePackId = packId;
     this.activePackName = packName;
     this.recalculateLevelLimits(nextConfigured);
+  }
+
+  public setActiveGamePackContent(options: {
+    tanks?: TankClassConfig[];
+    shapes?: CustomShapeConfig[];
+    types?: ShapeTypeConfig[];
+    deletedStockShapeIds?: string[];
+    deletedStockTankIds?: string[];
+    deletedTypeIds?: string[];
+    contentEnabled?: Partial<GamePackContentToggles>;
+    packId?: string | null;
+    packName?: string | null;
+    configuredLevelLimit?: number;
+  }): void {
+    this.contentEnabled = {
+      tanks: options.contentEnabled?.tanks !== false,
+      shapes: options.contentEnabled?.shapes !== false,
+      types: options.contentEnabled?.types !== false,
+      upgrades: options.contentEnabled?.upgrades !== false,
+    };
+    this.deletedTankIds = options.deletedStockTankIds ? [...options.deletedStockTankIds] : [];
+    this.deletedShapeIds = this.contentEnabled.shapes && options.deletedStockShapeIds ? [...options.deletedStockShapeIds] : [];
+    this.customShapes = this.contentEnabled.shapes && options.shapes ? options.shapes.map((s) => structuredClone(s)) : [];
+    this.shapeTypes = this.contentEnabled.types
+      ? resolveActiveShapeTypes(options.types ?? [], options.deletedTypeIds ?? [])
+      : resolveActiveShapeTypes();
+    if (options.tanks !== undefined) {
+      this.customTanks = this.contentEnabled.tanks ? options.tanks.filter((t) => t && t.isCustom) : [];
+    }
+    if (options.packId !== undefined) this.activePackId = options.packId;
+    if (options.packName !== undefined) this.activePackName = options.packName;
+    this.config.activePackShapes = this.customShapes;
+    this.config.activePackTypes = this.shapeTypes;
+    this.config.activeDeletedShapeIds = this.deletedShapeIds;
+    this.config.activeDeletedTankIds = this.deletedTankIds;
+    this.config.activeContentEnabled = this.contentEnabled;
+    this.config.customShapeCount = this.customShapes.filter((s) => !s.replacesStockKind).length;
+    this.recalculateLevelLimits(options.configuredLevelLimit);
   }
 
   public initializeWorld(spawnInitialEntities = true): void {
@@ -400,7 +461,8 @@ export class GameEngine {
 
   private awardXp(tank: TankEntity, rawXp: number, cls: TankClassConfig): void {
     const finalXp = tank.isBot ? rawXp / 1.4 : rawXp;
-    applyXpAndLevelUp(tank, finalXp, cls, this.config.levelCap);
+    const allowInfinite = !this.config.noCheats && Boolean(this.config.infiniteLevels);
+    applyXpAndLevelUp(tank, finalXp, cls, this.effectiveLevelLimit, allowInfinite);
   }
 
   public getSpawnPosition(teamIdx: number, teamCount: number): { x: number; y: number } {
@@ -471,16 +533,23 @@ export class GameEngine {
     carryOver?: { xp?: number; level?: number },
   ): TankEntity {
     const isSandboxMode = this.config.mode === 'sandbox' || this.config.mode === 'test_arena';
-    // Custom tanks are strictly restricted to Sandbox / Test Arena modes
-    const allowCustom = isSandboxMode && this.config.allowCustomTanks !== false;
+    // Custom tanks are allowed in Sandbox/Test Arena AND any non-NoCheats Custom Lobby where allowCustomTanks is enabled
+    const allowCustom = !this.config.noCheats && (isSandboxMode ? this.config.allowCustomTanks !== false : Boolean(this.config.allowCustomTanks));
     const requestedCustom = allowCustom
       ? (customConfig ?? this.customTanks.find((t) => t.id === classId))
       : undefined;
     const builtInClass = TANK_CLASSES[classId];
 
-    const startClass = isSandboxMode
-      ? (requestedCustom ?? builtInClass ?? TANK_CLASSES.tank)
-      : builtInClass && !builtInClass.isCustom && (builtInClass.unlockLevel <= 1 || builtInClass.tier === 1)
+    const allowedStockStarters = getStartingTankOptions();
+    const startClass = allowCustom && requestedCustom
+      ? requestedCustom
+      : isSandboxMode
+      ? (builtInClass ?? TANK_CLASSES.tank)
+      : builtInClass &&
+          !builtInClass.isCustom &&
+          (builtInClass.unlockLevel <= 1 ||
+            builtInClass.tier === 1 ||
+            allowedStockStarters.some((s) => s.id === builtInClass.id))
       ? builtInClass
       : TANK_CLASSES.tank;
 
@@ -547,14 +616,15 @@ export class GameEngine {
       spawnTime: this.simTime,
     };
 
+    const allowInfinite = !this.config.noCheats && Boolean(this.config.infiniteLevels);
     if (this.config.mode === 'test_arena' || isInstantMax) {
-      setTankLevelDirectly(tank, level, startClass, this.effectiveLevelLimit);
+      setTankLevelDirectly(tank, level, startClass, this.effectiveLevelLimit, allowInfinite);
     } else if (carryOver) {
       const keptXp = Math.max(0, Math.floor(carryOver.xp ?? 0));
       const keptLevel = Math.max(1, Math.min(this.effectiveLevelLimit, Math.floor(carryOver.level ?? 1)));
       const targetXp = Math.max(keptXp, xpRequiredForLevel(keptLevel));
       if (targetXp > 0) {
-        applyXpAndLevelUp(tank, targetXp, startClass, this.effectiveLevelLimit);
+        applyXpAndLevelUp(tank, targetXp, startClass, this.effectiveLevelLimit, allowInfinite);
       }
     }
 
@@ -577,9 +647,21 @@ export class GameEngine {
     const maxHp = computeMaxHp(1, stats, cls);
     const id = this.genId('bot');
 
+    const usedNames = new Set(this.tanks.map((t) => t.name.trim().toLowerCase()));
+    const availableNames = BOT_NAMES.filter((n) => !usedNames.has(n.toLowerCase()));
+    const chosenName =
+      availableNames.length > 0
+        ? availableNames[Math.floor(Math.random() * availableNames.length)]
+        : (() => {
+            const base = BOT_NAMES[Math.floor(Math.random() * BOT_NAMES.length)];
+            let suffix = 2;
+            while (usedNames.has(`${base} ${suffix}`.toLowerCase())) suffix++;
+            return `${base} ${suffix}`;
+          })();
+
     const bot: TankEntity = {
       id,
-      name: BOT_NAMES[Math.floor(Math.random() * BOT_NAMES.length)],
+      name: chosenName,
       isPlayer: false,
       isBot: true,
       botPersonality: personality,
@@ -776,7 +858,7 @@ export class GameEngine {
     return ally;
   }
 
-  private getConfiguredShapeWeight(kind: ShapeKind): number {
+  private getConfiguredShapeWeight(kind: ShapeKind, overrideWeight?: number, isRare?: boolean, isShiny?: boolean): number {
     const spec = SHAPE_SPECS[kind];
     const preset = this.config.shapePreset ?? 'standard';
     const rareMult = Math.max(0, Math.min(10, this.config.rareShapeMultiplier ?? 1));
@@ -786,87 +868,259 @@ export class GameEngine {
       if (!classicSet.includes(kind)) return 0;
     }
 
-    let w = spec.spawnWeight;
-    if (spec.isRare || spec.isShiny) {
+    let w = overrideWeight !== undefined ? overrideWeight : spec.spawnWeight;
+    if ((isRare ?? spec.isRare) || (isShiny ?? spec.isShiny)) {
       w *= rareMult * (preset === 'abundant_rare' ? 4.5 : 1);
     }
     if (
       preset === 'heavy_polygons' &&
-      (kind === 'hexagon' || kind === 'heptagon' || kind === 'octagon' || kind === 'beta_pentagon' || kind === 'alpha_pentagon')
+      (kind === 'hexagon' ||
+        kind === 'heptagon' ||
+        kind === 'octagon' ||
+        kind === 'nonagon' ||
+        kind === 'decagon' ||
+        kind === 'hendecagon' ||
+        kind === 'dodecagon' ||
+        kind === 'tridecagon' ||
+        kind === 'beta_pentagon' ||
+        kind === 'alpha_pentagon')
     ) {
       w *= 3.2;
     }
-    return w;
+    return Math.max(0, w);
   }
 
-  public spawnRandomShape(forcedKind?: ShapeKind, fx?: number, fy?: number): ShapeEntity {
-    let kind: ShapeKind = forcedKind ?? 'square';
-    if (!forcedKind) {
-      const entries = Object.keys(SHAPE_SPECS) as ShapeKind[];
-      const weights = entries.map((k) => this.getConfiguredShapeWeight(k));
-      const totalWeight = weights.reduce((acc, w) => acc + w, 0);
-      let r = Math.random() * Math.max(0.01, totalWeight);
-      for (let i = 0; i < entries.length; i++) {
-        r -= weights[i];
-        if (r <= 0) {
-          kind = entries[i];
-          break;
-        }
-      }
-    }
-
-    const spec = SHAPE_SPECS[kind];
-    const centerBias =
-      kind === 'alpha_pentagon' ||
-      kind === 'beta_pentagon' ||
-      kind === 'pentagon' ||
-      kind === 'heptagon' ||
-      kind === 'octagon' ||
-      kind === 'crasher' ||
-      kind === 'sentry_crasher';
-
-    let x = fx ?? 0;
-    let y = fy ?? 0;
-    if (fx === undefined || fy === undefined) {
-      if (centerBias) {
-        const cx = this.config.width * 0.5;
-        const cy = this.config.height * 0.5;
-        const spread = Math.min(this.config.width, this.config.height) * 0.28;
-        x = cx + (Math.random() - 0.5) * spread * 2;
-        y = cy + (Math.random() - 0.5) * spread * 2;
-      } else {
-        x = 120 + Math.random() * (this.config.width - 240);
-        y = 120 + Math.random() * (this.config.height - 240);
-      }
-    }
-
-    const driftAmp = kind === 'egg' ? 46 : 26;
+  public spawnCustomShape(
+    customCfg: CustomShapeConfig,
+    fx?: number,
+    fy?: number,
+    forcedTypeId?: ShapeTypeId,
+  ): ShapeEntity {
+    const x = fx ?? (120 + rollRandomUnit() * Math.max(100, this.config.width - 240));
+    const y = fy ?? (120 + rollRandomUnit() * Math.max(100, this.config.height - 240));
+    const driftAmp = customCfg.behavior === 'static' ? 0 : 28;
+    const baseKind: ShapeKind = customCfg.replacesStockKind ?? 'square';
     const shape: ShapeEntity = {
       id: this.genId('shp'),
-      kind,
+      kind: baseKind,
+      customShapeId: customCfg.id,
+      customName: customCfg.name,
       x,
       y,
       prevX: x,
       prevY: y,
-      vx: (Math.random() - 0.5) * driftAmp,
-      vy: (Math.random() - 0.5) * driftAmp,
-      angle: Math.random() * Math.PI * 2,
+      vx: (rollRandomUnit() - 0.5) * driftAmp,
+      vy: (rollRandomUnit() - 0.5) * driftAmp,
+      angle: rollRandomUnit() * Math.PI * 2,
       prevAngle: 0,
-      angularVel: (Math.random() - 0.5) * (kind === 'octagon' ? 0.35 : 0.75),
+      angularVel: customCfg.angularVel ?? 0.55,
+      radius: customCfg.radius,
+      collisionRadius: customCfg.radius * (customCfg.collisionRadiusScale ?? 1),
+      collisionMode: customCfg.collisionMode,
+      hp: customCfg.hp,
+      maxHp: customCfg.hp,
+      damage: customCfg.damage,
+      xpValue: customCfg.xp,
+      scoreValue: customCfg.score,
+      color: customCfg.color,
+      outlineColor: customCfg.outlineColor,
+      outlineWidth: customCfg.outlineWidth,
+      opacity: customCfg.opacity ?? 1,
+      sides: customCfg.sides,
+      nodes: customCfg.nodes ? structuredClone(customCfg.nodes) : undefined,
+      layers: customCfg.layers ? structuredClone(customCfg.layers) : undefined,
+      behavior: customCfg.behavior,
+      isSuperRare: customCfg.isSuperRare,
+      rarityOneIn: customCfg.rarityOneIn,
+      hitFlash: 0,
+      mass: customCfg.mass,
+      actionTimer: 1.5 + rollRandomUnit() * 2,
+    };
+    shape.prevAngle = shape.angle;
+
+    if (forcedTypeId) {
+      const forcedType = this.shapeTypes.find((t) => t.id === forcedTypeId);
+      if (forcedType) applyShapeType(shape, forcedType);
+    } else if (this.contentEnabled.types) {
+      const rareMult = Math.max(0, Math.min(10, this.config.rareShapeMultiplier ?? 1));
+      const rolled = rollShapeType(shape, this.shapeTypes, rareMult, customCfg.allowedTypeIds);
+      if (rolled) applyShapeType(shape, rolled);
+    }
+
+    ensureShapeBaseStats(shape);
+    this.shapes.push(shape);
+    return shape;
+  }
+
+  public spawnRandomShape(
+    forcedKind?: ShapeKind,
+    fx?: number,
+    fy?: number,
+    forcedTypeId?: ShapeTypeId,
+  ): ShapeEntity {
+    const registry = buildSpawnableShapeRegistry(this.customShapes, this.deletedShapeIds);
+    const rareMult = Math.max(0, Math.min(10, this.config.rareShapeMultiplier ?? 1));
+
+    let chosenEntry: (typeof registry)[number] | undefined;
+
+    if (forcedKind) {
+      chosenEntry = registry.find((e) => e.kind === forcedKind && !e.custom?.id) ?? registry.find((e) => e.kind === forcedKind);
+    } else {
+      // 1. Server-authoritative CSPRNG roll for exact 1-in-N super-rare shapes (9,000 -> 99,999+)
+      if (rareMult > 0 && this.config.shapePreset !== 'classic_only') {
+        const superRares = registry
+          .filter((e) => e.spec.rarityOneIn && e.spec.rarityOneIn >= 1)
+          .sort((a, b) => (b.spec.rarityOneIn ?? 0) - (a.spec.rarityOneIn ?? 0));
+        for (const sr of superRares) {
+          const chance = Math.min(1, (rareMult * (this.config.shapePreset === 'abundant_rare' ? 4.5 : 1)) / Math.max(1, sr.spec.rarityOneIn ?? 1));
+          if (rollRandomUnit() < chance) {
+            chosenEntry = sr;
+            break;
+          }
+        }
+      }
+
+      // 2. Weighted pool for vanilla + custom shapes
+      if (!chosenEntry) {
+        const weighted = registry.filter((e) => !e.spec.isSuperRare || e.spec.spawnWeight > 0);
+        const weights = weighted.map((e) =>
+          e.custom && !e.custom.replacesStockKind
+            ? Math.max(0, e.spec.spawnWeight)
+            : this.getConfiguredShapeWeight(e.kind, e.spec.spawnWeight, e.spec.isRare, e.spec.isShiny),
+        );
+        const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+        if (totalWeight > 0) {
+          let r = rollRandomUnit() * totalWeight;
+          for (let i = 0; i < weighted.length; i++) {
+            r -= weights[i];
+            if (r <= 0) {
+              chosenEntry = weighted[i];
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const kind: ShapeKind = chosenEntry?.kind ?? forcedKind ?? 'square';
+    const baseSpec = SHAPE_SPECS[kind];
+    const spec = chosenEntry?.spec ?? {
+      name: baseSpec.name,
+      sides: baseSpec.sides,
+      radius: baseSpec.radius,
+      hp: baseSpec.hp,
+      damage: baseSpec.damage,
+      xp: baseSpec.xp,
+      score: baseSpec.score,
+      color: baseSpec.color,
+      outlineColor: baseSpec.outlineColor,
+      outlineWidth: undefined,
+      opacity: 1,
+      spawnWeight: baseSpec.spawnWeight,
+      mass: baseSpec.mass,
+      isRare: baseSpec.isRare,
+      isShiny: baseSpec.isShiny,
+      isSuperRare: baseSpec.isSuperRare,
+      rarityOneIn: baseSpec.rarityOneIn,
+      centerBias:
+        kind === 'alpha_pentagon' ||
+        kind === 'beta_pentagon' ||
+        kind === 'pentagon' ||
+        kind === 'heptagon' ||
+        kind === 'octagon' ||
+        kind === 'nonagon' ||
+        kind === 'decagon' ||
+        kind === 'hendecagon' ||
+        kind === 'dodecagon' ||
+        kind === 'tridecagon' ||
+        kind === 'crasher' ||
+        kind === 'sentry_crasher',
+      behavior: baseSpec.behavior,
+      angularVel: undefined,
+      nodes: undefined,
+      layers: undefined,
+      collisionMode: 'circle' as const,
+      collisionRadiusScale: 1,
+      allowedTypeIds: undefined,
+    };
+
+    let x = fx ?? 0;
+    let y = fy ?? 0;
+    if (fx === undefined || fy === undefined) {
+      if (spec.centerBias) {
+        const cx = this.config.width * 0.5;
+        const cy = this.config.height * 0.5;
+        const spread = Math.min(this.config.width, this.config.height) * 0.28;
+        x = cx + (rollRandomUnit() - 0.5) * spread * 2;
+        y = cy + (rollRandomUnit() - 0.5) * spread * 2;
+      } else {
+        x = 120 + rollRandomUnit() * Math.max(100, this.config.width - 240);
+        y = 120 + rollRandomUnit() * Math.max(100, this.config.height - 240);
+      }
+    }
+
+    const driftAmp = spec.behavior === 'static' ? 0 : kind === 'egg' ? 46 : 26;
+    const shape: ShapeEntity = {
+      id: this.genId('shp'),
+      kind,
+      customShapeId: chosenEntry?.custom?.id,
+      customName: chosenEntry?.custom?.name,
+      x,
+      y,
+      prevX: x,
+      prevY: y,
+      vx: (rollRandomUnit() - 0.5) * driftAmp,
+      vy: (rollRandomUnit() - 0.5) * driftAmp,
+      angle: rollRandomUnit() * Math.PI * 2,
+      prevAngle: 0,
+      angularVel:
+        spec.angularVel !== undefined
+          ? spec.angularVel
+          : kind === 'crasher' || kind === 'sentry_crasher'
+          ? (rollRandomUnit() < 0.5 ? -1 : 1) * (1.2 + rollRandomUnit() * 0.7)
+          : (rollRandomUnit() - 0.5) *
+            (kind === 'octagon' ||
+            kind === 'nonagon' ||
+            kind === 'decagon' ||
+            kind === 'hendecagon' ||
+            kind === 'dodecagon' ||
+            kind === 'tridecagon'
+              ? 0.35
+              : 0.75),
       radius: spec.radius,
+      collisionRadius: spec.radius * (spec.collisionRadiusScale ?? 1),
+      collisionMode: spec.collisionMode ?? 'circle',
       hp: spec.hp,
       maxHp: spec.hp,
       damage: spec.damage,
       xpValue: spec.xp,
       scoreValue: spec.score,
       color: spec.color,
+      outlineColor: spec.outlineColor,
+      outlineWidth: spec.outlineWidth,
+      opacity: spec.opacity ?? 1,
       sides: spec.sides,
+      nodes: spec.nodes ? structuredClone(spec.nodes) : undefined,
+      layers: spec.layers ? structuredClone(spec.layers) : undefined,
+      behavior: spec.behavior,
+      isSuperRare: spec.isSuperRare,
+      rarityOneIn: spec.rarityOneIn,
       hitFlash: 0,
       mass: spec.mass,
-      actionTimer: 1.5 + Math.random() * 2,
+      actionTimer: 1.5 + rollRandomUnit() * 2,
     };
     shape.prevAngle = shape.angle;
 
+    // 3. Universal Shape Types roll (Shiny, Legendary, Rainbow 1-in-843,217, + custom Types)
+    if (forcedTypeId) {
+      const forcedType = this.shapeTypes.find((t) => t.id === forcedTypeId);
+      if (forcedType) applyShapeType(shape, forcedType);
+    } else if (this.contentEnabled.types) {
+      const rolledType = rollShapeType(shape, this.shapeTypes, rareMult, spec.allowedTypeIds);
+      if (rolledType) applyShapeType(shape, rolledType);
+    }
+
+    ensureShapeBaseStats(shape);
     this.shapes.push(shape);
     return shape;
   }
@@ -900,16 +1154,24 @@ export class GameEngine {
     opts?: {
       shape?: ProjectileEntity['shape'];
       color?: string;
+      outlineColor?: string;
       trail?: boolean;
       spin?: number;
       isHealing?: boolean;
       healAmount?: number;
+      healPierceAllies?: boolean;
+      healCanDamageEnemies?: boolean;
       poisonDps?: number;
       poisonDuration?: number;
+      poisonStacks?: boolean;
+      poisonColor?: string;
       homingRadius?: number;
       homingTurnRate?: number;
       explodeRadius?: number;
       explodeDamage?: number;
+      explodeColor?: string;
+      explodeTriggerOn?: 'hit' | 'expire' | 'both';
+      explodeFriendlyFire?: boolean;
     },
   ): ProjectileEntity {
     // Find inactive slot or overwrite oldest
@@ -949,16 +1211,24 @@ export class GameEngine {
     slot.barrelIdx = barrelIdx;
     slot.shape = opts?.shape;
     slot.color = opts?.color;
+    slot.outlineColor = opts?.outlineColor;
     slot.trail = opts?.trail ?? false;
     slot.spin = opts?.spin ?? 0;
     slot.isHealing = opts?.isHealing ?? false;
     slot.healAmount = opts?.healAmount ?? 0;
+    slot.healPierceAllies = opts?.healPierceAllies ?? false;
+    slot.healCanDamageEnemies = opts?.healCanDamageEnemies ?? true;
     slot.poisonDps = opts?.poisonDps ?? 0;
     slot.poisonDuration = opts?.poisonDuration ?? 0;
+    slot.poisonStacks = opts?.poisonStacks ?? false;
+    slot.poisonColor = opts?.poisonColor;
     slot.homingRadius = opts?.homingRadius;
     slot.homingTurnRate = opts?.homingTurnRate;
     slot.explodeRadius = opts?.explodeRadius;
     slot.explodeDamage = opts?.explodeDamage;
+    slot.explodeColor = opts?.explodeColor;
+    slot.explodeTriggerOn = opts?.explodeTriggerOn ?? 'hit';
+    slot.explodeFriendlyFire = opts?.explodeFriendlyFire ?? false;
     if (!slot.hitTargets) slot.hitTargets = new Map();
     else slot.hitTargets.clear();
     slot.subFireTimer = 0.28;
@@ -1025,15 +1295,16 @@ export class GameEngine {
     damage: number,
     sourceTank?: TankEntity,
     color = '#3b82f6',
+    allowFriendlyFire = false,
   ): void {
-    // 60% transparent blue circle (alpha 0.4)
+    // 60% transparent circle (alpha 0.4) in customizable color (blue by default)
     this.spawnAreaEffect('explosion', x, y, radius, color, 0.55, 0.4);
     const sourceId = sourceTank?.id ?? 'ability';
     const sourceTeam = sourceTank?.teamId ?? 'none';
 
     for (const target of this.tanks) {
       if (target.hp <= 0 || target.id === sourceId) continue;
-      if (sourceTank && !this.config.friendlyFire && target.teamId === sourceTeam) continue;
+      if (sourceTank && !this.config.friendlyFire && !allowFriendlyFire && target.teamId === sourceTeam) continue;
       const dist = Math.hypot(target.x - x, target.y - y);
       if (dist <= radius + target.radius) {
         if (!this.isTankProtected(target)) {
@@ -1495,16 +1766,46 @@ export class GameEngine {
       tank.angle = lerpAngle(tank.angle, targetAngle, 1 - Math.exp(-PHYSICS_CONFIG.tankTurnRate * dt));
     }
 
-    // Stealth opacity (Stalker / Manager)
+    // Stealth opacity (Passive Stealth Power OR legacy Stalker / Manager stealthFactor)
     const speedMag = Math.hypot(tank.vx, tank.vy);
     const wantsFire = tank.firing || tank.autoFire;
-    if (cls.stealthFactor > 0 && speedMag < 18 && !wantsFire) {
+    const stealthPower = cls.powers?.stealth?.enabled ? cls.powers.stealth : null;
+    if (stealthPower) {
+      const targetMinOpacity = Math.max(0.02, Math.min(0.95, 1 - stealthPower.transparency));
+      const fireBlocks = stealthPower.breakOnFire && wantsFire;
+      const isStill = speedMag < 18;
+      if (fireBlocks) {
+        tank.idleTime = 0;
+        tank.stealthMoveGraceLeft = 0;
+        tank.opacity = Math.min(1, tank.opacity + dt * 3.5);
+      } else if (isStill) {
+        tank.idleTime += dt;
+        if (tank.idleTime >= stealthPower.delay) {
+          tank.opacity = Math.max(targetMinOpacity, tank.opacity - dt * stealthPower.fadeSpeed);
+          if (stealthPower.allowMoveWhileStealthed) {
+            tank.stealthMoveGraceLeft = stealthPower.moveGraceDuration;
+          }
+        }
+      } else if (
+        stealthPower.allowMoveWhileStealthed &&
+        (tank.stealthMoveGraceLeft ?? 0) > 0 &&
+        tank.opacity < 0.99
+      ) {
+        // Keep current stealth transparency while moving until grace duration expires
+        tank.stealthMoveGraceLeft = Math.max(0, (tank.stealthMoveGraceLeft ?? 0) - dt);
+      } else {
+        tank.idleTime = 0;
+        tank.stealthMoveGraceLeft = 0;
+        tank.opacity = Math.min(1, tank.opacity + dt * 3.5);
+      }
+    } else if (cls.stealthFactor > 0 && speedMag < 18 && !wantsFire) {
       tank.idleTime += dt;
       if (tank.idleTime > 0.6) {
         tank.opacity = Math.max(1 - cls.stealthFactor, tank.opacity - dt * 0.9);
       }
     } else {
       tank.idleTime = 0;
+      tank.stealthMoveGraceLeft = 0;
       tank.opacity = Math.min(1, tank.opacity + dt * 3.5);
     }
 
@@ -1614,13 +1915,48 @@ export class GameEngine {
     const muzzleX = tank.x + cos * (barrel.length + barrel.offsetX) * scale + perpX * barrel.offsetY * scale;
     const muzzleY = tank.y + sin * (barrel.length + barrel.offsetX) * scale + perpY * barrel.offsetY * scale;
 
-    const { speed, damage, penetration, size } = computeBulletStats(barrel, tank.stats, cls);
-    const healAmount = barrel.isHealing ? computeHealingAmount(barrel, tank.stats, cls) : 0;
+    const allowInfinite = !this.config.noCheats && Boolean(this.config.infiniteLevels);
+    const { speed, damage, penetration, size } = computeBulletStats(
+      barrel,
+      tank.stats,
+      cls,
+      tank.level,
+      allowInfinite,
+    );
 
-    // Pull passive / on_hit custom tank abilities into fired projectiles
+    // Pull passive Powers + legacy on_hit abilities into fired projectiles
+    const explodePower = cls.powers?.explodingBullets?.enabled ? cls.powers.explodingBullets : null;
+    const poisonPower = cls.powers?.poisonBullets?.enabled ? cls.powers.poisonBullets : null;
+    const healPower = cls.powers?.healingBullets?.enabled ? cls.powers.healingBullets : null;
+
     const poisonAb = cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'poison' && (a.activation === 'on_hit' || a.activation === 'passive'));
     const homingAb = cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'homing' && (a.activation === 'passive' || a.activation === 'on_hit'));
     const explodeAb = cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'explosion' && a.activation === 'on_hit');
+
+    const effectiveHealing = Boolean(barrel.isHealing || healPower);
+    let healAmount = 0;
+    if (barrel.isHealing) {
+      healAmount = computeHealingAmount(barrel, tank.stats, cls);
+    } else if (healPower) {
+      const healLv = tank.stats.healingPower ?? 0;
+      const healScale = healPower.scaleWithHealingPower ? (1 + healLv * 0.2) * (cls.healingPowerMultiplier ?? 1) : 1;
+      healAmount = healPower.healAmount * healScale;
+    }
+
+    const effectiveShape = barrel.bulletShape ?? cls.bulletShape;
+    const effectiveColor =
+      barrel.bulletColor ??
+      cls.bulletColor ??
+      (effectiveHealing ? (healPower?.color || '#22c55e') : undefined);
+    const effectiveOutlineColor = barrel.bulletOutlineColor ?? cls.bulletOutlineColor;
+
+    const effectivePoisonDps = poisonPower?.dps ?? poisonAb?.strength;
+    const effectivePoisonDuration = poisonPower?.duration ?? poisonAb?.duration;
+    const effectiveExplodeRadius = explodePower?.radius ?? explodeAb?.radius;
+    const effectiveExplodeDamage = explodePower?.damage ?? explodeAb?.strength;
+    const effectiveExplodeColor = explodePower?.color ?? explodeAb?.color ?? '#3b82f6';
+    const effectiveExplodeTrigger = explodePower?.triggerOn ?? 'hit';
+    const effectiveExplodeFF = Boolean(explodePower?.friendlyFire);
 
     const count = Math.max(1, barrel.projectileCount);
 
@@ -1652,18 +1988,26 @@ export class GameEngine {
         homingAb ? 'homing' : barrel.weaponBehavior,
         barrelIdx,
         {
-          shape: barrel.bulletShape,
-          color: barrel.isHealing ? (barrel.bulletColor || '#22c55e') : barrel.bulletColor,
+          shape: effectiveShape,
+          color: effectiveColor,
+          outlineColor: effectiveOutlineColor,
           trail: barrel.bulletTrail,
           spin: barrel.bulletSpin,
-          isHealing: barrel.isHealing,
+          isHealing: effectiveHealing,
           healAmount,
-          poisonDps: poisonAb?.strength,
-          poisonDuration: poisonAb?.duration,
+          healPierceAllies: healPower?.pierceAllies,
+          healCanDamageEnemies: healPower ? healPower.canStillDamageEnemies !== false : true,
+          poisonDps: effectivePoisonDps,
+          poisonDuration: effectivePoisonDuration,
+          poisonStacks: poisonPower?.stacks,
+          poisonColor: poisonPower?.color,
           homingRadius: homingAb?.radius,
           homingTurnRate: homingAb?.strength,
-          explodeRadius: explodeAb?.radius,
-          explodeDamage: explodeAb?.strength,
+          explodeRadius: effectiveExplodeRadius,
+          explodeDamage: effectiveExplodeDamage,
+          explodeColor: effectiveExplodeColor,
+          explodeTriggerOn: effectiveExplodeTrigger,
+          explodeFriendlyFire: effectiveExplodeFF,
         },
       );
     }
@@ -1675,7 +2019,7 @@ export class GameEngine {
       tank.kbVy = (tank.kbVy ?? 0) - sin * barrel.recoil * rScale;
     }
 
-    if (tank.isPlayer && barrel.bulletSize >= 18) {
+    if (tank.isPlayer && size >= 18) {
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.22);
     }
   }
@@ -1696,7 +2040,7 @@ export class GameEngine {
 
     const spec = SHAPE_SPECS[shape.kind];
 
-    if (shape.kind === 'crasher' || shape.kind === 'sentry_crasher') {
+    if (shape.kind === 'crasher' || shape.kind === 'sentry_crasher' || shape.behavior === 'chase') {
       let nearest: TankEntity | null = null;
       let bestDist = shape.kind === 'sentry_crasher' ? 560 : 420;
       for (const t of this.tanks) {
@@ -1718,7 +2062,7 @@ export class GameEngine {
         if (shape.kind === 'sentry_crasher' && (shape.actionTimer ?? 0) <= 0) {
           shape.actionTimer = 1.65;
           this.spawnProjectile(
-            'boss_sentry',
+            `shape:${shape.id}`,
             'shape_sentry',
             'pink',
             shape.x + Math.cos(a) * (shape.radius + 4),
@@ -1736,10 +2080,16 @@ export class GameEngine {
           );
         }
       }
-    } else if (shape.kind === 'heptagon') {
-      // Armored Heptagons slowly regenerate if left undisturbed
-      if (shape.hitFlash <= 0 && shape.hp < shape.maxHp) {
-        shape.hp = Math.min(shape.maxHp, shape.hp + shape.maxHp * 0.014 * dt);
+    } else if (shape.behavior === 'phase') {
+      // Diamond & Purple Gem briefly phase-shift on a cooldown when damaged
+      if (shape.phaseTimer && shape.phaseTimer > 0) {
+        shape.phaseTimer = Math.max(0, shape.phaseTimer - dt);
+      } else if (shape.hitFlash > 0 && shape.hp < shape.maxHp * 0.9) {
+        shape.phaseTimer = 4.5;
+        const jumpA = rollRandomUnit() * Math.PI * 2;
+        const dist = 70 + rollRandomUnit() * 65;
+        shape.x = Math.max(120, Math.min(this.config.width - 120, shape.x + Math.cos(jumpA) * dist));
+        shape.y = Math.max(120, Math.min(this.config.height - 120, shape.y + Math.sin(jumpA) * dist));
       }
     } else if (shape.kind === 'octagon') {
       // Octagons emit slow defensive bolts when damaged below 75% HP
@@ -1748,7 +2098,7 @@ export class GameEngine {
         for (let k = 0; k < 4; k++) {
           const sa = shape.angle + (k * Math.PI) / 2;
           this.spawnProjectile(
-            'boss_octagon',
+            `shape:${shape.id}`,
             'shape_sentry',
             'orange',
             shape.x + Math.cos(sa) * shape.radius,
@@ -1771,6 +2121,12 @@ export class GameEngine {
         shape.vx += Math.cos(shape.angle) * 260 * dt;
         shape.vy += Math.sin(shape.angle) * 260 * dt;
       }
+    }
+
+    // Health regeneration: base regen + 0.03% per shape Level Up (applies to ALL shapes with regen or Level > 1)
+    const effectiveRegenRate = computeShapeEffectiveRegenRate(shape);
+    if (effectiveRegenRate > 0 && shape.hitFlash <= 0 && shape.hp < shape.maxHp) {
+      shape.hp = Math.min(shape.maxHp, shape.hp + shape.maxHp * effectiveRegenRate * dt);
     }
 
     shape.x += shape.vx * dt;
@@ -2004,6 +2360,21 @@ export class GameEngine {
 
       p.age += dt;
       if (p.age >= p.lifespan || p.hp <= 0) {
+        if (
+          p.explodeRadius &&
+          p.explodeDamage &&
+          (p.explodeTriggerOn === 'expire' || p.explodeTriggerOn === 'both')
+        ) {
+          this.triggerExplosion(
+            p.x,
+            p.y,
+            p.explodeRadius,
+            p.explodeDamage,
+            ownerMap.get(p.ownerId),
+            p.explodeColor || '#3b82f6',
+            Boolean(p.explodeFriendlyFire),
+          );
+        }
         p.active = false;
         continue;
       }
@@ -2246,8 +2617,9 @@ export class GameEngine {
 
         const clsA = getTankClass(a.classId, this.customTanks, a.customConfig);
         const clsB = getTankClass(b.classId, this.customTanks, b.customConfig);
-        const dmgA = computeBodyDamage(a.stats, clsA);
-        const dmgB = computeBodyDamage(b.stats, clsB);
+        const allowInfinite = !this.config.noCheats && Boolean(this.config.infiniteLevels);
+        const dmgA = computeBodyDamage(a.stats, clsA, a.level, allowInfinite);
+        const dmgB = computeBodyDamage(b.stats, clsB, b.level, allowInfinite);
         const res = resolveMutualDamage(a.hp, dmgA, b.hp, dmgB, dt * 5);
 
         if (!this.isTankProtected(a)) {
@@ -2276,11 +2648,13 @@ export class GameEngine {
     }
 
     // C. Tank vs Shape
+    const allowInfiniteDmg = !this.config.noCheats && Boolean(this.config.infiniteLevels);
     for (const tank of this.tanks) {
       if (tank.hp <= 0) continue;
       const cls = getTankClass(tank.classId, this.customTanks, tank.customConfig);
-      const bodyDmg = computeBodyDamage(tank.stats, cls);
-      const nearbyShapes = this.shapeHash.query(tank.x, tank.y, tank.radius + 90);
+      const bodyDmg = computeBodyDamage(tank.stats, cls, tank.level, allowInfiniteDmg);
+      // SpatialHash.insert indexes every shape's full [x-r, x+r] AABB, so tank.radius + 48 catches shapes of any size (including 340px Void Hexagon)
+      const nearbyShapes = this.shapeHash.query(tank.x, tank.y, tank.radius + 48);
       for (const shape of nearbyShapes) {
         if (shape.hp <= 0) continue;
         const col = checkCircleCollision(tank.x, tank.y, tank.radius, shape.x, shape.y, shape.radius);
@@ -2297,6 +2671,9 @@ export class GameEngine {
         if (!this.isTankProtected(tank)) {
           tank.hp -= res.aDamageTaken;
           tank.hitFlash = 0.06;
+          tank.lastDamagedById = shape.id;
+          tank.lastDamagedByName = shape.customName || SHAPE_SPECS[shape.kind].name;
+          tank.lastDamagedByType = 'shape';
         }
         shape.hp -= res.bDamageTaken;
         shape.hitFlash = 0.08;
@@ -2320,6 +2697,21 @@ export class GameEngine {
             p.x -= col.nx * col.overlap;
             p.y -= col.ny * col.overlap;
           } else {
+            if (
+              p.explodeRadius &&
+              p.explodeDamage &&
+              (p.explodeTriggerOn === 'hit' || p.explodeTriggerOn === 'both' || !p.explodeTriggerOn)
+            ) {
+              this.triggerExplosion(
+                p.x,
+                p.y,
+                p.explodeRadius,
+                p.explodeDamage,
+                tankById.get(p.ownerId),
+                p.explodeColor || '#3b82f6',
+                Boolean(p.explodeFriendlyFire),
+              );
+            }
             p.active = false;
             hitObstacle = true;
             break;
@@ -2364,7 +2756,8 @@ export class GameEngine {
       if (!p.active) continue;
 
       // Projectile vs Shape
-      const nearShapes = this.shapeHash.query(p.x, p.y, p.radius + 85);
+      // SpatialHash.insert indexes every shape's full AABB, so p.radius + 32 catches shapes of any size
+      const nearShapes = this.shapeHash.query(p.x, p.y, p.radius + 32);
       for (const shape of nearShapes) {
         if (shape.hp <= 0) continue;
         if (!this.canProjectileHit(p, shape.id)) continue;
@@ -2381,12 +2774,26 @@ export class GameEngine {
 
         if (p.poisonDps && p.poisonDuration) {
           shape.poisonTimer = Math.max(shape.poisonTimer ?? 0, p.poisonDuration);
-          shape.poisonDps = Math.max(shape.poisonDps ?? 0, p.poisonDps);
+          shape.poisonDps = p.poisonStacks
+            ? Math.min(p.poisonDps * 3, (shape.poisonDps ?? 0) + p.poisonDps)
+            : Math.max(shape.poisonDps ?? 0, p.poisonDps);
           shape.poisonSourceId = p.ownerId;
           shape.poisonSourceName = tankById.get(p.ownerId)?.name ?? 'Poison';
         }
-        if (p.explodeRadius && p.explodeDamage) {
-          this.triggerExplosion(p.x, p.y, p.explodeRadius, p.explodeDamage, tankById.get(p.ownerId), '#3b82f6');
+        if (
+          p.explodeRadius &&
+          p.explodeDamage &&
+          (p.explodeTriggerOn === 'hit' || p.explodeTriggerOn === 'both' || !p.explodeTriggerOn)
+        ) {
+          this.triggerExplosion(
+            p.x,
+            p.y,
+            p.explodeRadius,
+            p.explodeDamage,
+            tankById.get(p.ownerId),
+            p.explodeColor || '#3b82f6',
+            Boolean(p.explodeFriendlyFire),
+          );
         }
 
         p.hp -= shape.damage * 0.7;
@@ -2412,10 +2819,14 @@ export class GameEngine {
           if (!col.colliding) continue;
           this.markProjectileHit(p, target.id);
           this.applyHealing(p.ownerId, target, p.healAmount ?? 12, 1);
-          p.active = false;
-          break;
+          if (!p.healPierceAllies) {
+            p.active = false;
+            break;
+          }
+          continue;
         }
 
+        if (p.isHealing && !sameTeam && p.healCanDamageEnemies === false) continue;
         if (!this.config.friendlyFire && sameTeam) continue;
         if (!this.canProjectileHit(p, target.id)) continue;
 
@@ -2433,28 +2844,51 @@ export class GameEngine {
           const kbMag = p.knockback * PHYSICS_CONFIG.knockbackImpulseScale + PHYSICS_CONFIG.knockbackBaseImpulse;
           target.kbVx = (target.kbVx ?? 0) + col.nx * kbMag;
           target.kbVy = (target.kbVy ?? 0) + col.ny * kbMag;
-          target.lastDamagedById = p.ownerId;
-          target.lastDamagedByName = owner ? owner.name : shapeOrBossName(p.ownerId);
-          target.lastDamagedByType = owner
-            ? (owner.isBot ? 'bot' : 'player')
-            : p.ownerId.startsWith('boss_')
-            ? 'boss'
-            : 'hazard';
+          const sourceShape = p.ownerId.startsWith('shape:')
+            ? this.shapes.find((s) => s.id === p.ownerId.slice(6))
+            : undefined;
+          if (sourceShape) {
+            target.lastDamagedById = sourceShape.id;
+            target.lastDamagedByName = sourceShape.customName || SHAPE_SPECS[sourceShape.kind].name;
+            target.lastDamagedByType = 'shape';
+          } else {
+            target.lastDamagedById = p.ownerId;
+            target.lastDamagedByName = owner ? owner.name : shapeOrBossName(p.ownerId);
+            target.lastDamagedByType = owner
+              ? (owner.isBot ? 'bot' : 'player')
+              : p.ownerId.startsWith('boss_')
+              ? 'boss'
+              : 'hazard';
+          }
 
           if (p.poisonDps && p.poisonDuration) {
             target.poisonTimer = Math.max(target.poisonTimer ?? 0, p.poisonDuration);
-            target.poisonDps = Math.max(target.poisonDps ?? 0, p.poisonDps);
+            target.poisonDps = p.poisonStacks
+              ? Math.min(p.poisonDps * 3, (target.poisonDps ?? 0) + p.poisonDps)
+              : Math.max(target.poisonDps ?? 0, p.poisonDps);
             target.poisonSourceId = p.ownerId;
             target.poisonSourceName = owner ? owner.name : 'Poison';
           }
         }
 
-        if (p.explodeRadius && p.explodeDamage) {
-          this.triggerExplosion(p.x, p.y, p.explodeRadius, p.explodeDamage, owner, '#3b82f6');
+        if (
+          p.explodeRadius &&
+          p.explodeDamage &&
+          (p.explodeTriggerOn === 'hit' || p.explodeTriggerOn === 'both' || !p.explodeTriggerOn)
+        ) {
+          this.triggerExplosion(
+            p.x,
+            p.y,
+            p.explodeRadius,
+            p.explodeDamage,
+            owner,
+            p.explodeColor || '#3b82f6',
+            Boolean(p.explodeFriendlyFire),
+          );
         }
 
         const cls = getTankClass(target.classId, this.customTanks, target.customConfig);
-        p.hp -= computeBodyDamage(target.stats, cls) * 0.55;
+        p.hp -= computeBodyDamage(target.stats, cls, target.level, allowInfiniteDmg) * 0.55;
         if (p.hp <= 0) {
           p.active = false;
           break;
@@ -2474,12 +2908,26 @@ export class GameEngine {
           boss.hitFlash = 0.07;
           if (p.poisonDps && p.poisonDuration) {
             boss.poisonTimer = Math.max(boss.poisonTimer ?? 0, p.poisonDuration);
-            boss.poisonDps = Math.max(boss.poisonDps ?? 0, p.poisonDps);
+            boss.poisonDps = p.poisonStacks
+              ? Math.min(p.poisonDps * 3, (boss.poisonDps ?? 0) + p.poisonDps)
+              : Math.max(boss.poisonDps ?? 0, p.poisonDps);
             boss.poisonSourceId = p.ownerId;
             boss.poisonSourceName = tankById.get(p.ownerId)?.name ?? 'Poison';
           }
-          if (p.explodeRadius && p.explodeDamage) {
-            this.triggerExplosion(p.x, p.y, p.explodeRadius, p.explodeDamage, tankById.get(p.ownerId), '#3b82f6');
+          if (
+            p.explodeRadius &&
+            p.explodeDamage &&
+            (p.explodeTriggerOn === 'hit' || p.explodeTriggerOn === 'both' || !p.explodeTriggerOn)
+          ) {
+            this.triggerExplosion(
+              p.x,
+              p.y,
+              p.explodeRadius,
+              p.explodeDamage,
+              tankById.get(p.ownerId),
+              p.explodeColor || '#3b82f6',
+              Boolean(p.explodeFriendlyFire),
+            );
           }
           p.hp -= boss.damage * 0.8;
           if (p.hp <= 0) p.active = false;
@@ -2520,22 +2968,43 @@ export class GameEngine {
   }
 
   private awardShapeKill(killer: TankEntity | undefined, shape: ShapeEntity): void {
-    // Octagon releases a parting burst of amber shards when shattered
-    if (shape.kind === 'octagon') {
-      for (let k = 0; k < 6; k++) {
-        const a = shape.angle + (k * Math.PI) / 3;
+    // Idempotent guard: rewards & death bursts can NEVER be triggered or claimed more than once
+    if (shape.rewardClaimed) return;
+    const accumulated = claimShapeAccumulatedRewards(shape);
+
+    // Octagon+ tiers and burst_death super-rare/custom shapes release a parting burst when shattered
+    if (
+      shape.kind === 'octagon' ||
+      shape.kind === 'nonagon' ||
+      shape.kind === 'decagon' ||
+      shape.kind === 'hendecagon' ||
+      shape.kind === 'dodecagon' ||
+      shape.kind === 'tridecagon' ||
+      shape.behavior === 'burst_death'
+    ) {
+      const bolts =
+        shape.kind === 'crimson_nova'
+          ? 10
+          : shape.kind === 'cobalt_obelisk' || shape.kind === 'tridecagon'
+          ? 8
+          : shape.kind === 'dodecagon' || shape.kind === 'hendecagon'
+          ? 7
+          : 6;
+      const col = shape.kind === 'cobalt_obelisk' ? 'blue' : shape.kind === 'crimson_nova' ? 'red' : 'orange';
+      for (let k = 0; k < bolts; k++) {
+        const a = shape.angle + (k * Math.PI * 2) / bolts;
         this.spawnProjectile(
-          'boss_octagon',
+          `shape:${shape.id}`,
           'shape_sentry',
-          'orange',
+          col,
           shape.x,
           shape.y,
           a,
-          290,
-          7,
-          12,
+          shape.isSuperRare ? 330 : 290,
+          shape.isSuperRare ? 8 : 7,
+          shape.isSuperRare ? 16 : 12,
           10,
-          0.85,
+          0.95,
           15,
           'bullet',
           'standard',
@@ -2546,9 +3015,17 @@ export class GameEngine {
 
     if (killer && killer.hp > 0) {
       const xpGain = shape.xpValue * this.config.xpMultiplier;
-      killer.score += Math.round(shape.scoreValue * this.config.xpMultiplier);
+      const scoreGain = Math.round(shape.scoreValue * this.config.xpMultiplier);
+      // Transfer accumulated internal progression rewards (100% transferred to destroying player)
+      const transferXp = killer.isBot ? 0 : accumulated.xp;
+      const transferScore = killer.isBot ? 0 : Math.round(accumulated.score);
+      killer.score = Math.min(Number.MAX_SAFE_INTEGER, killer.score + scoreGain + transferScore);
       const cls = getTankClass(killer.classId, this.customTanks, killer.customConfig);
       this.awardXp(killer, xpGain, cls);
+      if (transferXp > 0) {
+        const allowInfinite = !this.config.noCheats && Boolean(this.config.infiniteLevels);
+        applyXpAndLevelUp(killer, transferXp, cls, this.effectiveLevelLimit, allowInfinite);
+      }
     }
   }
 
@@ -2616,13 +3093,18 @@ export class GameEngine {
       }
 
       const killer = dead.lastDamagedById ? this.tanks.find((t) => t.id === dead.lastDamagedById) : undefined;
+      const killerShape =
+        !killer && dead.lastDamagedByType === 'shape' && dead.lastDamagedById
+          ? this.shapes.find((s) => s.id === dead.lastDamagedById && s.hp > 0)
+          : undefined;
+
       if (killer && killer.id !== dead.id) {
         killer.kills++;
         if (this.config.mode === 'two_teams' || this.config.mode === 'four_teams') {
           this.teamKills.set(killer.teamColor, (this.teamKills.get(killer.teamColor) ?? 0) + 1);
         }
         const xpBounty = Math.max(250, Math.round(dead.xp * 0.45));
-        killer.score += Math.max(250, Math.round(dead.score * 0.5));
+        killer.score = Math.min(Number.MAX_SAFE_INTEGER, killer.score + Math.max(250, Math.round(dead.score * 0.5)));
         const kCls = getTankClass(killer.classId, this.customTanks, killer.customConfig);
         this.awardXp(killer, xpBounty, kCls);
         this.pushKillFeed(killer.name, dead.name, kCls.name);
@@ -2630,13 +3112,21 @@ export class GameEngine {
           this.hitstopTimer = 0.045;
           this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.35);
         }
+      } else if (killerShape) {
+        // Shapes gain hidden XP/Score & Level ONLY when defeating REAL players (never bots!)
+        if (dead.isPlayer && !dead.isBot) {
+          applyShapePlayerKillReward(killerShape, dead.xp, dead.score);
+        }
+        if (dead.lastDamagedByName) {
+          this.pushKillFeed(dead.lastDamagedByName, dead.name, 'Collision');
+        }
       } else if (dead.lastDamagedByName) {
         this.pushKillFeed(dead.lastDamagedByName, dead.name, 'Collision');
       }
 
       if (dead.isPlayer && !this.isHeadless) {
         this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.7);
-        const killerType: 'bot' | 'player' | 'boss' | 'hazard' = killer
+        const killerType: 'bot' | 'player' | 'boss' | 'shape' | 'hazard' = killer
           ? (killer.isBot ? 'bot' : 'player')
           : (dead.lastDamagedByType ?? 'hazard');
         this.callbacks.onPlayerDeath?.({
@@ -2709,7 +3199,9 @@ export class GameEngine {
   public evolvePlayerTank(tankId: string, nextClassId: string, bypassUnlock = false): boolean {
     const tank = this.tanks.find((t) => t.id === tankId);
     if (!tank) return false;
-    const allowCustom = (this.config.mode === 'sandbox' || this.config.mode === 'test_arena') && this.config.allowCustomTanks !== false;
+    const isSandboxMode = this.config.mode === 'sandbox' || this.config.mode === 'test_arena';
+    const allowCustom =
+      !this.config.noCheats && (isSandboxMode ? this.config.allowCustomTanks !== false : Boolean(this.config.allowCustomTanks));
     return evolveTankClass(tank, nextClassId, this.customTanks, bypassUnlock, allowCustom);
   }
 
@@ -2777,6 +3269,7 @@ export class GameEngine {
     shapes: Array<{
       id: string;
       kind: ShapeKind;
+      customShapeId?: string;
       x: number;
       y: number;
       angle: number;
@@ -2784,7 +3277,16 @@ export class GameEngine {
       hp: number;
       maxHp: number;
       color: string;
+      outlineColor?: string;
+      outlineWidth?: number;
+      opacity?: number;
       sides: number;
+      isSuperRare?: boolean;
+      rarityOneIn?: number;
+      shapeTypeId?: ShapeTypeId;
+      shapeTypeName?: string;
+      shapeTypeEffect?: ShapeTypeVisualEffect;
+      level?: number;
       hitFlash: number;
       poisonTimer?: number;
     }>;
@@ -2811,6 +3313,7 @@ export class GameEngine {
       type: ProjectileEntity['type'];
       shape?: ProjectileEntity['shape'];
       color?: string;
+      outlineColor?: string;
       isHealing?: boolean;
       x: number;
       y: number;
@@ -2819,12 +3322,14 @@ export class GameEngine {
     }>;
     areaEffects: AreaEffect[];
     teamZones: TeamZone[];
+    teamKills: Record<string, number>;
     killFeed: KillFeedItem[];
     levelLimitState: {
       configuredLevelLimit: number;
       effectiveLevelLimit: number;
       autoExpanded: boolean;
       highestRequiredCustomLevel: number;
+      infiniteLevels?: boolean;
     };
   } {
     return {
@@ -2861,6 +3366,7 @@ export class GameEngine {
       shapes: this.shapes.map((s) => ({
         id: s.id,
         kind: s.kind,
+        customShapeId: s.customShapeId,
         x: Math.round(s.x),
         y: Math.round(s.y),
         angle: Math.round(s.angle * 100) / 100,
@@ -2868,7 +3374,17 @@ export class GameEngine {
         hp: Math.round(s.hp),
         maxHp: s.maxHp,
         color: s.color,
+        outlineColor: s.outlineColor,
+        outlineWidth: s.outlineWidth,
+        opacity: s.opacity,
         sides: s.sides,
+        isSuperRare: s.isSuperRare || undefined,
+        rarityOneIn: s.rarityOneIn,
+        shapeTypeId: s.shapeTypeId,
+        shapeTypeName: s.shapeTypeName,
+        shapeTypeEffect: s.shapeTypeEffect,
+        // Shape Level may be displayed; internalXp and internalScore are NEVER serialized!
+        level: s.level && s.level > 1 ? s.level : undefined,
         hitFlash: s.hitFlash,
         poisonTimer: s.poisonTimer ? Math.round(s.poisonTimer * 10) / 10 : undefined,
       })),
@@ -2898,6 +3414,7 @@ export class GameEngine {
           type: p.type,
           shape: p.shape,
           color: p.color,
+          outlineColor: p.outlineColor,
           isHealing: p.isHealing || undefined,
           x: Math.round(p.x),
           y: Math.round(p.y),
@@ -2911,12 +3428,14 @@ export class GameEngine {
         radius: Math.round(fx.radius),
       })),
       teamZones: this.getTeamZones(),
+      teamKills: Object.fromEntries(this.teamKills.entries()),
       killFeed: this.killFeed,
       levelLimitState: {
         configuredLevelLimit: this.configuredLevelLimit,
         effectiveLevelLimit: this.effectiveLevelLimit,
         autoExpanded: this.autoExpandedLevelLimit,
         highestRequiredCustomLevel: this.highestRequiredCustomLevel,
+        infiniteLevels: !this.config.noCheats && Boolean(this.config.infiniteLevels),
       },
     };
   }
