@@ -1,4 +1,4 @@
-# Httos.io
+# Note! the Following is AI Generated, i am Sorry. Httos.io
 
 A geometric multiplayer 2D tank arena built with React, TypeScript, Vite, Express, WebSockets (`ws`), and HTML5 Canvas.
 
