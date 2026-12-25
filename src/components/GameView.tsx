@@ -816,10 +816,18 @@ export const GameView: React.FC<GameViewProps> = ({
                 barrelTimers: [],
                 barrelBurstLeft: [],
                 barrelBurstTimer: [],
-                autoTurretAngles: [],
+                autoTurretAngles: st.autoTurretAngles ?? [],
                 hitFlash: st.hitFlash,
                 healFlash: st.healFlash,
                 poisonTimer: st.poisonTimer,
+                freezeTimer: st.freezeTimer,
+                glitchTimer: st.glitchTimer,
+                shieldHp: st.shieldHp,
+                maxShieldHp: st.maxShieldHp,
+                shieldFlash: st.shieldFlash,
+                shardAngle: st.shardAngle,
+                interceptorAngle: st.interceptorAngle,
+                interceptorCooldowns: st.interceptorCooldowns,
                 activeAuraRadius: st.activeAuraRadius,
                 activeAuraColor: st.activeAuraColor,
                 opacity: st.opacity,
@@ -863,6 +871,15 @@ export const GameView: React.FC<GameViewProps> = ({
               local.hitFlash = st.hitFlash;
               local.healFlash = st.healFlash;
               local.poisonTimer = st.poisonTimer;
+              local.freezeTimer = st.freezeTimer;
+              local.glitchTimer = st.glitchTimer;
+              local.shieldHp = st.shieldHp;
+              local.maxShieldHp = st.maxShieldHp;
+              local.shieldFlash = st.shieldFlash;
+              local.shardAngle = st.shardAngle;
+              local.interceptorAngle = st.interceptorAngle;
+              local.interceptorCooldowns = st.interceptorCooldowns;
+              if (st.autoTurretAngles) local.autoTurretAngles = st.autoTurretAngles;
               local.activeAuraRadius = st.activeAuraRadius;
               local.activeAuraColor = st.activeAuraColor;
               local.invincibleTimer = st.invincibleTimer;
@@ -930,6 +947,8 @@ export const GameView: React.FC<GameViewProps> = ({
               slot.color = sp.color;
               slot.outlineColor = sp.outlineColor;
               slot.isHealing = sp.isHealing;
+              (slot as typeof slot & { fxFlags?: number }).fxFlags = sp.fxFlags;
+              slot.opacity = sp.opacity;
               slot.x = sp.x;
               slot.y = sp.y;
               slot.angle = sp.angle;
@@ -940,9 +959,16 @@ export const GameView: React.FC<GameViewProps> = ({
               slot.color = undefined;
               slot.outlineColor = undefined;
               slot.isHealing = undefined;
+              slot.opacity = undefined;
+              (slot as typeof slot & { fxFlags?: number }).fxFlags = undefined;
             }
           }
           engine.areaEffects = snap.areaEffects ?? [];
+          engine.mines = snap.mines ?? [];
+          engine.decoys = snap.decoys ?? [];
+          engine.repairDrones = snap.repairDrones ?? [];
+          engine.gravityWells = snap.gravityWells ?? [];
+          engine.delayedCharges = snap.delayedCharges ?? [];
 
           activePlayer = engine.tanks.find((t) => t.id === playerIdRef.current);
         }
@@ -1014,6 +1040,11 @@ export const GameView: React.FC<GameViewProps> = ({
         projectiles: engine.projectiles,
         particles: engine.particles,
         areaEffects: engine.areaEffects,
+        mines: engine.mines,
+        decoys: engine.decoys,
+        repairDrones: engine.repairDrones,
+        gravityWells: engine.gravityWells,
+        delayedCharges: engine.delayedCharges,
         teamZones: engine.getTeamZones(),
         customTanks: engine.customTanks,
         showTeammateNames: saveRef.current.ui.showTeammateNames !== false,

@@ -65,8 +65,16 @@ import {
   drawTankBodyShape,
   drawTankPreview,
   drawTankTextDecorations,
+  drawTurretMiniTank,
 } from '../game/renderer.ts';
-import { ALL_TANK_LIST, validateAndSanitizeTankConfig } from '../game/tanks.ts';
+import {
+  ALL_TANK_LIST,
+  createDefaultTankBarrelTemplate,
+  createDefaultTankTurret,
+  createDefaultTurretBarrels,
+  getEffectiveTurretBarrels,
+  validateAndSanitizeTankConfig,
+} from '../game/tanks.ts';
 import { TankPowersSection } from './TankPowersSection.tsx';
 import type {
   AbilityActivation,
@@ -114,6 +122,10 @@ const MAX_UNDO = 40;
 
 function genId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function isTurretLayer(b: BarrelConfig): boolean {
+  return Boolean(b.isAutoTurret || b.shape === 'auto_turret');
 }
 
 function makeDefaultBarrel(id: string, patch: Partial<BarrelConfig> = {}): BarrelConfig {
@@ -238,6 +250,14 @@ function decoHandles(d: DecorativePart): { resizeX: number; resizeY: number; rot
 }
 
 function hitTestBarrel(b: BarrelConfig, wx: number, wy: number): boolean {
+  if (b.isAutoTurret || b.shape === 'auto_turret') {
+    const cos = Math.cos(b.angleOffset);
+    const sin = Math.sin(b.angleOffset);
+    const tx = cos * b.offsetX - sin * b.offsetY;
+    const ty = sin * b.offsetX + cos * b.offsetY;
+    const hitR = Math.max(12, (b.turretSize ?? 12) * 1.24 + 5);
+    return Math.hypot(wx - tx, wy - ty) <= hitR;
+  }
   const cos = Math.cos(-b.angleOffset);
   const sin = Math.sin(-b.angleOffset);
   const lx = wx * cos - wy * sin;
@@ -283,6 +303,7 @@ export const TankEditor: React.FC<TankEditorProps> = ({
   const [selection, setSelection] = useState<SelectionRef>(() =>
     tank.barrels[0] ? { kind: 'barrel', id: tank.barrels[0].id } : { kind: 'body' },
   );
+  const [selectedTurretBarrelId, setSelectedTurretBarrelId] = useState<string | null>(null);
   const [leftTab, setLeftTab] = useState<'layers' | 'library'>('layers');
   const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 900 : true));
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true));
@@ -302,6 +323,9 @@ export const TankEditor: React.FC<TankEditorProps> = ({
     transform: true,
     appearance: true,
     combat: true,
+    barrelPowers: false,
+    turretPowers: false,
+    subBarrelPowers: false,
     stats: false,
     upgrades: false,
     powers: true,
@@ -539,17 +563,21 @@ export const TankEditor: React.FC<TankEditorProps> = ({
         if (p.zIndex < 0) drawDecorativePart(ctx, p, 1, 0);
       }
 
-      // Barrels
+      const col = TEAM_COLORS[save.selectedColor];
+      const editorBodyFill = tank.color || col.fill;
+      const editorBodyStroke = tank.outlineColor || col.stroke;
+
+      // Non-turret barrels (behind hull)
       for (const b of tank.barrels) {
         if (b.visible === false || (b.groupId && hiddenGroups.has(b.groupId))) continue;
-        drawBarrel(ctx, b, 1, 0, undefined, tank.outlineColor);
+        if (b.isAutoTurret || b.shape === 'auto_turret') continue;
+        drawBarrel(ctx, b, 1, 0, undefined, editorBodyStroke, editorBodyFill);
       }
 
       // Body
       if (tank.bodyVisible !== false) {
-        const col = TEAM_COLORS[save.selectedColor];
-        ctx.fillStyle = tank.color || col.fill;
-        ctx.strokeStyle = tank.outlineColor || col.stroke;
+        ctx.fillStyle = editorBodyFill;
+        ctx.strokeStyle = editorBodyStroke;
         ctx.lineWidth = 3;
         ctx.lineJoin = 'round';
         drawTankBodyShape(ctx, tank.bodyShape, 0, 0, tank.bodySize, 0);
@@ -559,8 +587,14 @@ export const TankEditor: React.FC<TankEditorProps> = ({
 
       // Healer '+' center indicator
       if (tank.isHealer && tank.bodyVisible !== false) {
-        const col = TEAM_COLORS[save.selectedColor];
-        drawMedicPlusIcon(ctx, tank.bodySize, col.fill, tank.outlineColor || col.stroke);
+        drawMedicPlusIcon(ctx, tank.bodySize, col.fill, editorBodyStroke);
+      }
+
+      // Mini-tank turrets sit ON TOP of the hull with a grey circle base below them
+      for (const b of tank.barrels) {
+        if (b.visible === false || (b.groupId && hiddenGroups.has(b.groupId))) continue;
+        if (!b.isAutoTurret && b.shape !== 'auto_turret') continue;
+        drawTurretMiniTank(ctx, b, 1, 0, undefined, editorBodyFill, editorBodyStroke);
       }
 
       // Decorative above
@@ -583,7 +617,21 @@ export const TankEditor: React.FC<TankEditorProps> = ({
         ctx.restore();
       } else if (selection?.kind === 'barrel') {
         const b = tank.barrels.find((x) => x.id === selection.id);
-        if (b) {
+        if (b && (b.isAutoTurret || b.shape === 'auto_turret')) {
+          const cos = Math.cos(b.angleOffset);
+          const sin = Math.sin(b.angleOffset);
+          const tx = cos * b.offsetX - sin * b.offsetY;
+          const ty = sin * b.offsetX + cos * b.offsetY;
+          const r = Math.max(5, b.turretSize ?? 12) * 1.24 + 4;
+          ctx.save();
+          ctx.strokeStyle = '#0ea5e9';
+          ctx.lineWidth = 2 / zoom;
+          ctx.setLineDash([5 / zoom, 3 / zoom]);
+          ctx.beginPath();
+          ctx.arc(tx, ty, r, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        } else if (b) {
           ctx.save();
           ctx.rotate(b.angleOffset);
           ctx.strokeStyle = '#0ea5e9';
@@ -1007,19 +1055,38 @@ export const TankEditor: React.FC<TankEditorProps> = ({
   };
 
   // Layer actions
-  const addBarrelPreset = (preset: 'standard' | 'sniper' | 'flared' | 'drone' | 'twin_rail' | 'auto' | 'heal' | 'gatling') => {
+  const addTankTurret = () => {
     if (tank.barrels.length >= 24) {
-      flashNote('Maximum 24 barrels reached');
+      flashNote('Maximum 24 barrels/turrets reached');
+      return;
+    }
+    const existingTurrets = tank.barrels.filter(isTurretLayer).length;
+    const id = genId('turret');
+    const nextTurret = createDefaultTankTurret(id, {
+      label: `Turret ${existingTurrets + 1}`,
+      autoFire: false,
+    });
+    commitTank((prev) => ({ ...prev, barrels: [...prev.barrels, nextTurret] }));
+    setSelection({ kind: 'barrel', id });
+    setSelectedTurretBarrelId(nextTurret.turretBarrels?.[0]?.id ?? null);
+  };
+
+  const addBarrelPreset = (preset: 'standard' | 'sniper' | 'flared' | 'drone' | 'twin_rail' | 'auto' | 'heal' | 'gatling') => {
+    if (preset === 'auto') {
+      addTankTurret();
+      return;
+    }
+    if (tank.barrels.length >= 24) {
+      flashNote('Maximum 24 barrels/turrets reached');
       return;
     }
     const id = genId('b');
-    const cfgMap: Record<typeof preset, Partial<BarrelConfig>> = {
+    const cfgMap: Record<Exclude<typeof preset, 'auto'>, Partial<BarrelConfig>> = {
       standard: { label: 'Cannon', shape: 'rect', length: 44, width: 18 },
       sniper: { label: 'Sniper Barrel', shape: 'rect', length: 62, width: 16, bulletSpeed: 820, reloadTime: 0.65, damageMultiplier: 1.5 },
       flared: { label: 'Scatter Tube', shape: 'flared', length: 42, width: 24, spread: 0.25 },
-      drone: { label: 'Drone Bay', shape: 'drone_spawner', length: 34, width: 24, projectileType: 'drone', weaponBehavior: 'homing', maxDrones: 3, autoFire: true },
+      drone: { label: 'Drone Bay', shape: 'drone_spawner', length: 34, width: 24, projectileType: 'drone', weaponBehavior: 'homing', maxDrones: 3, autoFire: false },
       twin_rail: { label: 'Rail Cannon', shape: 'twin_rail', length: 50, width: 18, burstCount: 2 },
-      auto: { label: 'Auto Turret', shape: 'auto_turret', length: 32, width: 14, isAutoTurret: true, autoFire: true },
       heal: { label: 'Heal Nozzle', shape: 'rounded', length: 44, width: 18, isHealing: true, color: '#86efac', bulletColor: '#22c55e' },
       gatling: { label: 'Gatling', shape: 'gatling', length: 48, width: 22, reloadTime: 0.16, damageMultiplier: 0.5 },
     };
@@ -1122,7 +1189,10 @@ export const TankEditor: React.FC<TankEditorProps> = ({
     }
   };
 
+  const regularBarrels = tank.barrels.filter((b) => !isTurretLayer(b));
+  const turretLayers = tank.barrels.filter(isTurretLayer);
   const selectedBarrel = selection?.kind === 'barrel' ? tank.barrels.find((b) => b.id === selection.id) ?? null : null;
+  const selectedIsTurret = Boolean(selectedBarrel && isTurretLayer(selectedBarrel));
   const selectedDeco = selection?.kind === 'deco' ? tank.decorativeParts?.find((d) => d.id === selection.id) ?? null : null;
   const selectedText = selection?.kind === 'text' ? tank.textDecorations?.find((t) => t.id === selection.id) ?? null : null;
 
@@ -1523,11 +1593,12 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                     </div>
                   </div>
 
-                  {/* Groups Header */}
+                  {/* Barrels (non-turret) */}
                   <div className="flex items-center justify-between pt-1">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Barrels ({tank.barrels.length})</span>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Barrels ({regularBarrels.length})</span>
                     <button
                       type="button"
+                      aria-label="Add Barrel"
                       onClick={() => addBarrelPreset('standard')}
                       className="text-[11px] font-bold text-sky-600 dark:text-sky-400 flex items-center gap-0.5"
                     >
@@ -1536,7 +1607,7 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                   </div>
 
                   <div className="space-y-1">
-                    {tank.barrels.map((b, idx) => {
+                    {regularBarrels.map((b, idx) => {
                       const isSel = selection?.kind === 'barrel' && selection.id === b.id;
                       const label = b.label || `Barrel ${idx + 1}`;
                       return (
@@ -1585,6 +1656,80 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                         </div>
                       );
                     })}
+                    {regularBarrels.length === 0 && (
+                      <p className="text-[10px] text-slate-400 px-1 py-0.5">No regular barrels.</p>
+                    )}
+                  </div>
+
+                  {/* Separate Mini-Tank Turrets section */}
+                  <div className="flex items-center justify-between pt-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Turrets ({turretLayers.length})</span>
+                    <button
+                      type="button"
+                      aria-label="Add Turret"
+                      onClick={addTankTurret}
+                      className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 flex items-center gap-0.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    {turretLayers.map((t, idx) => {
+                      const isSel = selection?.kind === 'barrel' && selection.id === t.id;
+                      const label = t.label || `Turret ${idx + 1}`;
+                      return (
+                        <div
+                          key={t.id}
+                          onClick={() => {
+                            setSelection({ kind: 'barrel', id: t.id });
+                            setSelectedTurretBarrelId(getEffectiveTurretBarrels(t)[0]?.id ?? null);
+                          }}
+                          onDoubleClick={() => {
+                            setRenamingKey(`barrel:${t.id}`);
+                            setRenameVal(label);
+                          }}
+                          className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border cursor-pointer text-xs ${
+                            isSel
+                              ? 'border-indigo-500 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 font-semibold'
+                              : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          {renamingKey === `barrel:${t.id}` ? (
+                            <input
+                              type="text"
+                              value={renameVal}
+                              autoFocus
+                              onChange={(e) => setRenameVal(e.target.value)}
+                              onBlur={() => {
+                                commitTank((p) => ({
+                                  ...p,
+                                  barrels: p.barrels.map((x) => (x.id === t.id ? { ...x, label: renameVal.trim() || x.label } : x)),
+                                }));
+                                setRenamingKey(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                              }}
+                              className="flex-1 min-w-0 px-1 py-0.5 rounded bg-white dark:bg-slate-950 border border-indigo-500 text-xs"
+                            />
+                          ) : (
+                            <span className="truncate flex-1">{label}</span>
+                          )}
+                          <div className="flex items-center shrink-0">
+                            <button type="button" onClick={(e) => { e.stopPropagation(); moveBarrelOrder(t.id, -1); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700" title="Move Up"><ArrowUp className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); moveBarrelOrder(t.id, 1); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700" title="Move Down"><ArrowDown className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); commitTank((p) => ({ ...p, barrels: p.barrels.map((x) => (x.id === t.id ? { ...x, visible: x.visible === false } : x)) })); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700">{t.visible === false ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}</button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); commitTank((p) => ({ ...p, barrels: p.barrels.map((x) => (x.id === t.id ? { ...x, locked: !x.locked } : x)) })); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700">{t.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3 opacity-45" />}</button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); duplicateSelection({ kind: 'barrel', id: t.id }); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-200/70 dark:hover:bg-slate-700" title="Duplicate"><Copy className="w-3 h-3" /></button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); deleteSelection({ kind: 'barrel', id: t.id }); }} className="w-6 h-6 flex items-center justify-center rounded hover:bg-red-100 dark:hover:bg-red-950 text-red-500" title="Delete"><Trash2 className="w-3 h-3" /></button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {turretLayers.length === 0 && (
+                      <p className="text-[10px] text-slate-400 px-1 py-0.5">No turrets yet.</p>
+                    )}
                   </div>
 
                   {/* Decorative Parts */}
@@ -1895,7 +2040,7 @@ export const TankEditor: React.FC<TankEditorProps> = ({
             <div className="flex items-center justify-between px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">
               <span className="text-xs font-bold flex items-center gap-1.5">
                 <Sliders className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                Properties · {selectedBarrel ? 'Barrel' : selectedText ? 'Text / Character' : selectedDeco ? 'Decorative' : 'Tank Body'}
+                Properties · {selectedIsTurret ? 'Turret' : selectedBarrel ? 'Barrel' : selectedText ? 'Text / Character' : selectedDeco ? 'Decorative' : 'Tank Body'}
               </span>
               <button
                 type="button"
@@ -1910,12 +2055,20 @@ export const TankEditor: React.FC<TankEditorProps> = ({
               {/* TRANSFORM SECTION */}
               {(selectedBarrel || selectedDeco || selectedText) && (
                 <PropSection title="Transform" open={openSections.transform} onToggle={() => toggleSection('transform')}>
-                  {selectedBarrel && (
+                  {selectedBarrel && selectedIsTurret && (
                     <div className="space-y-2">
                       <NumSlider label="Offset X" value={selectedBarrel.offsetX} min={-40} max={60} step={1} def={0} onChange={(v) => updateBarrel({ offsetX: v })} />
                       <NumSlider label="Offset Y" value={selectedBarrel.offsetY} min={-50} max={50} step={1} def={0} onChange={(v) => updateBarrel({ offsetY: v })} />
-                      <NumSlider label="Length" value={selectedBarrel.length} min={10} max={95} step={1} def={46} onChange={(v) => updateBarrel({ length: v })} />
-                      <NumSlider label="Width" value={selectedBarrel.width} min={4} max={56} step={1} def={20} onChange={(v) => updateBarrel({ width: v })} />
+                      <NumSlider label="Mount Angle (deg)" value={Math.round((selectedBarrel.angleOffset * 180) / Math.PI)} min={-180} max={180} step={1} def={0} onChange={(v) => updateBarrel({ angleOffset: (v * Math.PI) / 180 })} />
+                      <NumSlider label="Turret Size" value={selectedBarrel.turretSize ?? 12} min={6} max={32} step={1} def={12} onChange={(v) => updateBarrel({ turretSize: v })} />
+                    </div>
+                  )}
+                  {selectedBarrel && !selectedIsTurret && (
+                    <div className="space-y-2">
+                      <NumSlider label="Offset X" value={selectedBarrel.offsetX} min={-40} max={60} step={1} def={0} onChange={(v) => updateBarrel({ offsetX: v })} />
+                      <NumSlider label="Offset Y" value={selectedBarrel.offsetY} min={-50} max={50} step={1} def={0} onChange={(v) => updateBarrel({ offsetY: v })} />
+                      <NumSlider label="Length" value={selectedBarrel.length} min={10} max={95} step={1} def={42} onChange={(v) => updateBarrel({ length: v })} />
+                      <NumSlider label="Width" value={selectedBarrel.width} min={4} max={56} step={1} def={19} onChange={(v) => updateBarrel({ width: v })} />
                       <NumSlider label="Angle (deg)" value={Math.round((selectedBarrel.angleOffset * 180) / Math.PI)} min={-180} max={180} step={1} def={0} onChange={(v) => updateBarrel({ angleOffset: (v * Math.PI) / 180 })} />
                     </div>
                   )}
@@ -1968,16 +2121,56 @@ export const TankEditor: React.FC<TankEditorProps> = ({
 
               {/* APPEARANCE SECTION */}
               <PropSection title="Appearance" open={openSections.appearance} onToggle={() => toggleSection('appearance')}>
-                {selectedBarrel ? (
+                {selectedBarrel && selectedIsTurret ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500">Turret Body</span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="color"
+                          aria-label="Turret Body Color"
+                          value={selectedBarrel.turretBodyColor || tank.color || TEAM_COLORS[save.selectedColor].fill}
+                          onChange={(e) => updateBarrel({ turretBodyColor: e.target.value })}
+                          className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"
+                        />
+                        {selectedBarrel.turretBodyColor && (
+                          <button type="button" onClick={() => updateBarrel({ turretBodyColor: undefined })} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500">Turret Outline</span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="color"
+                          aria-label="Turret Outline Color"
+                          value={selectedBarrel.turretBodyOutlineColor || tank.outlineColor || TEAM_COLORS[save.selectedColor].stroke}
+                          onChange={(e) => updateBarrel({ turretBodyOutlineColor: e.target.value })}
+                          className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"
+                        />
+                        {selectedBarrel.turretBodyOutlineColor && (
+                          <button type="button" onClick={() => updateBarrel({ turretBodyOutlineColor: undefined })} className="text-[10px] px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Customize individual turret barrel colors &amp; shapes inside Turret Configuration below.
+                    </p>
+                  </div>
+                ) : selectedBarrel ? (
                   <div className="space-y-2.5">
                     <label className="block">
                       <span className="text-[11px] font-semibold text-slate-500">Barrel Shape</span>
                       <select
-                        value={selectedBarrel.shape}
+                        value={selectedBarrel.shape === 'auto_turret' ? 'rect' : selectedBarrel.shape}
                         onChange={(e) => updateBarrel({ shape: e.target.value as BarrelShape })}
                         className="mt-1 w-full min-h-[38px] px-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
                       >
-                        {(['rect', 'trapezoid', 'flared', 'auto_turret', 'drone_spawner', 'twin_rail', 'rounded', 'gatling'] as BarrelShape[]).map((s) => (
+                        {(['rect', 'trapezoid', 'flared', 'drone_spawner', 'twin_rail', 'rounded', 'gatling'] as BarrelShape[]).map((s) => (
                           <option key={s} value={s}>{s}</option>
                         ))}
                       </select>
@@ -2182,8 +2375,8 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                 )}
               </PropSection>
 
-              {/* COMBAT & PROJECTILE (PRESERVED) */}
-              {selectedBarrel && (
+              {/* COMBAT & PROJECTILE (REGULAR BARRELS ONLY) */}
+              {selectedBarrel && !selectedIsTurret && (
                 <PropSection title="Combat & Projectile" open={openSections.combat} onToggle={() => toggleSection('combat')}>
                   <div className="space-y-2">
                     <div className="grid grid-cols-2 gap-1.5">
@@ -2251,18 +2444,364 @@ export const TankEditor: React.FC<TankEditorProps> = ({
                     <NumSlider label="Burst Count" value={selectedBarrel.burstCount} min={1} max={6} step={1} def={1} onChange={(v) => updateBarrel({ burstCount: v })} />
                     <NumSlider label="Pellets" value={selectedBarrel.projectileCount} min={1} max={8} step={1} def={1} onChange={(v) => updateBarrel({ projectileCount: v })} />
                     <NumSlider label="Max Drones" value={selectedBarrel.maxDrones ?? 4} min={1} max={20} step={1} def={4} onChange={(v) => updateBarrel({ maxDrones: v })} />
-                    <div className="flex items-center gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pt-1">
                       <label className="flex items-center gap-1.5 cursor-pointer">
-                        <input type="checkbox" checked={selectedBarrel.autoFire} onChange={(e) => updateBarrel({ autoFire: e.target.checked })} className="accent-sky-600" />
+                        <input
+                          type="checkbox"
+                          aria-label="Auto-fire barrel"
+                          checked={selectedBarrel.autoFire}
+                          onChange={(e) => updateBarrel({ autoFire: e.target.checked })}
+                          className="accent-sky-600"
+                        />
                         Auto-fire
                       </label>
                       <label className="flex items-center gap-1.5 cursor-pointer">
-                        <input type="checkbox" checked={Boolean(selectedBarrel.isHealing)} onChange={(e) => updateBarrel({ isHealing: e.target.checked })} className="accent-emerald-600" />
+                        <input
+                          type="checkbox"
+                          aria-label="Disable manual fire for barrel"
+                          checked={Boolean(selectedBarrel.disableManualFire)}
+                          onChange={(e) => updateBarrel({ disableManualFire: e.target.checked })}
+                          className="accent-amber-600"
+                        />
+                        Disable Manual Fire
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          aria-label="Healing barrel"
+                          checked={Boolean(selectedBarrel.isHealing)}
+                          onChange={(e) => updateBarrel({ isHealing: e.target.checked })}
+                          className="accent-emerald-600"
+                        />
                         Healing
                       </label>
                     </div>
                   </div>
                 </PropSection>
+              )}
+
+              {/* TURRET CONFIGURATION (separate from regular barrels; defaults to Default Tank) */}
+              {selectedBarrel && selectedIsTurret && (() => {
+                const tBarrels = getEffectiveTurretBarrels(selectedBarrel);
+                const activeTb = tBarrels.find((tb) => tb.id === selectedTurretBarrelId) ?? tBarrels[0] ?? null;
+                const commitTurretBarrels = (next: BarrelConfig[], selectId?: string | null) => {
+                  updateBarrel({
+                    turretBarrels: next,
+                    turretBarrelCount: (next.length >= 1 && next.length <= 4 ? next.length : 1) as 1 | 2 | 3 | 4,
+                  });
+                  if (selectId !== undefined) setSelectedTurretBarrelId(selectId);
+                };
+                const updateSubBarrel = (patch: Partial<BarrelConfig>) => {
+                  if (!activeTb) return;
+                  commitTurretBarrels(
+                    tBarrels.map((tb) => (tb.id === activeTb.id ? { ...tb, ...patch } : tb)),
+                  );
+                };
+                return (
+                  <PropSection title="Turret Configuration" open={openSections.combat} onToggle={() => toggleSection('combat')}>
+                    <div className="space-y-2.5">
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Defaults match the Default Tank (Length 42, Width 19, Reload 0.40s, no inherited tank stats or powers).
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                        <label className="flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            aria-label="Auto-fire turret"
+                            checked={selectedBarrel.autoFire}
+                            onChange={(e) => updateBarrel({ autoFire: e.target.checked })}
+                            className="accent-indigo-600"
+                          />
+                          Auto-fire
+                        </label>
+                        <label className="flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            aria-label="Disable manual fire for turret"
+                            checked={Boolean(selectedBarrel.disableManualFire)}
+                            onChange={(e) => updateBarrel({ disableManualFire: e.target.checked })}
+                            className="accent-amber-600"
+                          />
+                          Disable Manual Fire
+                        </label>
+                      </div>
+
+                      <div className="space-y-1">
+                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                          Quick Barrel Presets
+                        </span>
+                        <div className="grid grid-cols-4 gap-1">
+                          {([1, 2, 3, 4] as const).map((cnt) => {
+                            const active = tBarrels.length === cnt;
+                            return (
+                              <button
+                                key={cnt}
+                                type="button"
+                                aria-label={`${cnt} Barrel`}
+                                onClick={() => {
+                                  const built = createDefaultTurretBarrels(cnt);
+                                  commitTurretBarrels(built, built[0]?.id ?? null);
+                                }}
+                                className={`py-1.5 rounded-md text-[10px] font-bold border transition-colors ${
+                                  active
+                                    ? 'bg-indigo-600 border-indigo-500 text-white'
+                                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-400'
+                                }`}
+                              >
+                                {cnt} Barrel
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Customizable Mini-Tank Barrel List */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                            Turret Barrels ({tBarrels.length})
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Add Turret Barrel"
+                            onClick={() => {
+                              if (tBarrels.length >= 12) return;
+                              const newTb = createDefaultTankBarrelTemplate(genId('tb'), {
+                                label: `Barrel ${tBarrels.length + 1}`,
+                                angleOffset: ((tBarrels.length * Math.PI) / 4) % (Math.PI * 2),
+                                recoil: 0,
+                                autoFire: false,
+                              });
+                              commitTurretBarrels([...tBarrels, newTb], newTb.id);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-bold"
+                          >
+                            + Add
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {tBarrels.map((tb, tbIdx) => {
+                            const isSel = activeTb?.id === tb.id;
+                            return (
+                              <button
+                                key={tb.id}
+                                type="button"
+                                onClick={() => setSelectedTurretBarrelId(tb.id)}
+                                className={`px-2 py-1 rounded text-[10px] font-semibold border transition-colors ${
+                                  isSel
+                                    ? 'bg-indigo-600 border-indigo-500 text-white'
+                                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-indigo-400'
+                                }`}
+                              >
+                                {tb.label || `Barrel ${tbIdx + 1}`}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Full Controls for Selected Turret Barrel */}
+                      {activeTb && (
+                        <div className="rounded-md border border-slate-200 dark:border-slate-700/80 bg-white/80 dark:bg-slate-900/70 p-2 space-y-2">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[10px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                              Edit: {activeTb.label || 'Turret Barrel'}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                aria-label="Duplicate Turret Barrel"
+                                onClick={() => {
+                                  if (tBarrels.length >= 12) return;
+                                  const dup: BarrelConfig = {
+                                    ...activeTb,
+                                    id: genId('tb'),
+                                    label: `${activeTb.label || 'Barrel'} Copy`,
+                                  };
+                                  commitTurretBarrels([...tBarrels, dup], dup.id);
+                                }}
+                                className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[9px] font-bold hover:border-indigo-400"
+                              >
+                                Dup
+                              </button>
+                              {tBarrels.length > 1 && (
+                                <button
+                                  type="button"
+                                  aria-label="Delete Turret Barrel"
+                                  onClick={() => {
+                                    const next = tBarrels.filter((tb) => tb.id !== activeTb.id);
+                                    commitTurretBarrels(next, next[0]?.id ?? null);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 text-[9px] font-bold hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                                >
+                                  Del
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <NumSlider label="Length" value={activeTb.length} min={6} max={95} step={1} def={42} onChange={(v) => updateSubBarrel({ length: v })} />
+                          <NumSlider label="Width" value={activeTb.width} min={4} max={56} step={1} def={19} onChange={(v) => updateSubBarrel({ width: v })} />
+                          <NumSlider label="Offset X" value={activeTb.offsetX} min={-40} max={60} step={1} def={0} onChange={(v) => updateSubBarrel({ offsetX: v })} />
+                          <NumSlider label="Offset Y" value={activeTb.offsetY} min={-50} max={50} step={1} def={0} onChange={(v) => updateSubBarrel({ offsetY: v })} />
+                          <NumSlider
+                            label="Angle (deg)"
+                            value={Math.round((activeTb.angleOffset * 180) / Math.PI)}
+                            min={-180}
+                            max={180}
+                            step={1}
+                            def={0}
+                            onChange={(deg) => updateSubBarrel({ angleOffset: (deg * Math.PI) / 180 })}
+                          />
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <label className="space-y-0.5">
+                              <span className="text-[10px] font-semibold text-slate-500">Shape</span>
+                              <select
+                                aria-label="Turret Barrel Shape"
+                                value={activeTb.shape === 'auto_turret' ? 'rect' : activeTb.shape}
+                                onChange={(e) => updateSubBarrel({ shape: e.target.value as BarrelShape })}
+                                className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-1.5 py-1 text-[10px]"
+                              >
+                                {(['rect', 'trapezoid', 'flared', 'drone_spawner', 'twin_rail', 'rounded', 'gatling'] as BarrelShape[]).map((s) => (
+                                  <option key={s} value={s}>{s}</option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="space-y-0.5">
+                              <span className="text-[10px] font-semibold text-slate-500">Projectile</span>
+                              <select
+                                aria-label="Turret Projectile Type"
+                                value={activeTb.projectileType}
+                                onChange={(e) => updateSubBarrel({ projectileType: e.target.value as ProjectileType })}
+                                className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-1.5 py-1 text-[10px]"
+                              >
+                                {(['bullet', 'rocket', 'drone', 'trap', 'minion', 'swarm', 'missile'] as ProjectileType[]).map((pt) => (
+                                  <option key={pt} value={pt}>{pt}</option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <label className="flex items-center justify-between gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                              <span>Barrel Color</span>
+                              <input
+                                type="color"
+                                aria-label="Turret Barrel Color"
+                                value={activeTb.color || '#94a3b8'}
+                                onChange={(e) => updateSubBarrel({ color: e.target.value })}
+                                className="w-8 h-6 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"
+                              />
+                            </label>
+                            <label className="flex items-center justify-between gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                              <span>Bullet Color</span>
+                              <input
+                                type="color"
+                                aria-label="Turret Bullet Color"
+                                value={activeTb.bulletColor || TEAM_COLORS[save.selectedColor].fill}
+                                onChange={(e) => updateSubBarrel({ bulletColor: e.target.value, bulletOutlineColor: darkenHexColor(e.target.value, 0.25) })}
+                                className="w-8 h-6 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"
+                              />
+                            </label>
+                          </div>
+                          <NumSlider label="Damage Mult" value={activeTb.damageMultiplier} min={0} max={6} step={0.05} def={1} onChange={(v) => updateSubBarrel({ damageMultiplier: v })} />
+                          <NumSlider label="Reload (s)" value={activeTb.reloadTime} min={0.08} max={5} step={0.02} def={0.4} onChange={(v) => updateSubBarrel({ reloadTime: v })} />
+                          <NumSlider label="Bullet Speed" value={activeTb.bulletSpeed} min={80} max={1400} step={10} def={540} onChange={(v) => updateSubBarrel({ bulletSpeed: v })} />
+                          <NumSlider label="Penetration" value={activeTb.penetration} min={1} max={100} step={1} def={12} onChange={(v) => updateSubBarrel({ penetration: v })} />
+                          <NumSlider label="Spread" value={activeTb.spread} min={0} max={1.5} step={0.01} def={0.04} onChange={(v) => updateSubBarrel({ spread: v })} />
+                          <NumSlider label="Pellets" value={activeTb.projectileCount} min={1} max={8} step={1} def={1} onChange={(v) => updateSubBarrel({ projectileCount: v })} />
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-0.5 text-[10px]">
+                            <label className="flex items-center gap-1 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                aria-label="Auto-fire turret barrel"
+                                checked={activeTb.autoFire}
+                                onChange={(e) => updateSubBarrel({ autoFire: e.target.checked })}
+                                className="accent-indigo-600"
+                              />
+                              Auto-fire
+                            </label>
+                            <label className="flex items-center gap-1 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                aria-label="Disable manual fire for turret barrel"
+                                checked={Boolean(activeTb.disableManualFire)}
+                                onChange={(e) => updateSubBarrel({ disableManualFire: e.target.checked })}
+                                className="accent-amber-600"
+                              />
+                              No Manual
+                            </label>
+                            <label className="flex items-center gap-1 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                aria-label="Healing turret barrel"
+                                checked={Boolean(activeTb.isHealing)}
+                                onChange={(e) => updateSubBarrel({ isHealing: e.target.checked })}
+                                className="accent-emerald-600"
+                              />
+                              Healing
+                            </label>
+                          </div>
+
+                          <PropSection
+                            title="Bullet Powers (Sub-Barrel)"
+                            open={Boolean(openSections.subBarrelPowers)}
+                            onToggle={() => toggleSection('subBarrelPowers')}
+                          >
+                            <TankPowersSection
+                              bulletOnly
+                              compact
+                              powersOverride={activeTb.powers}
+                              inheritedPowers={selectedBarrel.powers}
+                              helperText="Overrides this turret's bullet powers for this sub-barrel only."
+                              onChange={(next) => updateSubBarrel({ powers: next })}
+                            />
+                          </PropSection>
+                        </div>
+                      )}
+
+                      <PropSection
+                        title="Bullet Powers (Turret)"
+                        open={Boolean(openSections.turretPowers)}
+                        onToggle={() => toggleSection('turretPowers')}
+                      >
+                        <TankPowersSection
+                          bulletOnly
+                          compact
+                          powersOverride={selectedBarrel.powers}
+                          helperText="Applies only to this turret (does not inherit parent tank powers)."
+                          onChange={(next) => updateBarrel({ powers: next })}
+                        />
+                      </PropSection>
+                    </div>
+                  </PropSection>
+                );
+              })()}
+
+              {/* NON-DESTRUCTIVE ACTION + INDIVIDUAL BULLET POWERS FOR REGULAR BARRELS */}
+              {selectedBarrel && !selectedIsTurret && (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Add Mini-Tank Turret"
+                    onClick={addTankTurret}
+                    className="w-full min-h-[38px] rounded-lg border border-indigo-400/60 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center justify-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Mini-Tank Turret (keeps this barrel)
+                  </button>
+                  <PropSection
+                    title="Bullet Powers (Barrel)"
+                    open={Boolean(openSections.barrelPowers)}
+                    onToggle={() => toggleSection('barrelPowers')}
+                  >
+                    <TankPowersSection
+                      bulletOnly
+                      compact
+                      powersOverride={selectedBarrel.powers}
+                      inheritedPowers={tank.powers}
+                      helperText="Overrides tank bullet powers for this barrel without increasing bullet size."
+                      onChange={(next) => updateBarrel({ powers: next })}
+                    />
+                  </PropSection>
+                </>
               )}
 
               {/* TANK STATS (12 MULTIPLIERS) */}

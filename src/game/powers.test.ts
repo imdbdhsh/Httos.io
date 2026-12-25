@@ -345,3 +345,140 @@ test('sanitizeMobileLayout preserves custom positions/scales and clamps invalid 
   assert.deepEqual(layout.abilityButtons, DEFAULT_MOBILE_LAYOUT.abilityButtons);
   assert.deepEqual(layout.statusHud, DEFAULT_MOBILE_LAYOUT.statusHud);
 });
+
+test('Stealth supports 99.5% transparency, ignoreBulletHits, and shareBulletVisibility', () => {
+  const stealthTank: TankClassConfig = {
+    id: 'custom_phantom_995',
+    name: 'Phantom 99.5',
+    description: '',
+    tier: 1,
+    unlockLevel: 1,
+    parentIds: [],
+    upgradesTo: [],
+    bodyShape: 'triangle',
+    bodySize: 24,
+    speedMultiplier: 1,
+    healthMultiplier: 1,
+    regenMultiplier: 1,
+    bodyDamageMultiplier: 1,
+    fovMultiplier: 1,
+    stealthFactor: 0,
+    isCustom: true,
+    barrels: [makeBaseBarrel({ reloadTime: 0.25, bulletSpeed: 300, recoil: 0 })],
+    powers: {
+      stealth: {
+        enabled: true,
+        delay: 0.1,
+        transparency: 0.995, // target opacity 0.005
+        fadeSpeed: 4.0,
+        allowMoveWhileStealthed: true,
+        moveGraceDuration: 2.0,
+        breakOnFire: false,
+        ignoreBulletHits: true,
+        shareBulletVisibility: true,
+      },
+    },
+  };
+
+  const validated = validateAndSanitizeTankConfig(stealthTank);
+  assert.ok(validated.valid && validated.config);
+  assert.equal(validated.config.powers?.stealth?.transparency, 0.995);
+  assert.equal(validated.config.powers?.stealth?.ignoreBulletHits, true);
+  assert.equal(validated.config.powers?.stealth?.shareBulletVisibility, true);
+  assert.equal(validated.config.powers?.stealth?.breakOnFire, false);
+
+  const engine = new GameEngine(makeSandboxConfig(), {}, true);
+  engine.setActiveCustomTanks([validated.config]);
+  const phantom = engine.spawnPlayer('Phantom', validated.config.id, 'blue');
+  phantom.x = 1000;
+  phantom.y = 1000;
+  phantom.invincibleTimer = 0;
+
+  // Fade all the way to 99.5% transparent (opacity ~0.005)
+  for (let i = 0; i < 45; i++) engine.step(1 / 60);
+  assert.ok(
+    Math.abs(phantom.opacity - 0.005) < 0.001,
+    `Expected opacity ~0.005 at 99.5% transparency, got ${phantom.opacity}`,
+  );
+
+  // Firing while breakOnFire=false keeps stealth AND fired bullet shares opacity 0.005
+  phantom.firing = true;
+  phantom.barrelTimers = [1];
+  engine.step(1 / 60);
+  assert.ok(phantom.opacity <= 0.01, `Firing should not break stealth when breakOnFire=false, got ${phantom.opacity}`);
+  const bullet = engine.projectiles.find((p) => p.active && p.ownerId === phantom.id);
+  assert.ok(bullet, 'Expected bullet to be fired');
+  assert.equal(bullet.shareOpacity, true);
+  assert.ok(
+    bullet.opacity !== undefined && Math.abs(bullet.opacity - 0.005) < 0.001,
+    `Expected bullet opacity ~0.005, got ${bullet.opacity}`,
+  );
+
+  const snap = engine.serializeSnapshot();
+  const snapBullet = snap.projectiles.find((p) => p.ownerId === phantom.id);
+  assert.ok(snapBullet && snapBullet.opacity === 0.005, `Expected snapshot bullet opacity 0.005, got ${snapBullet?.opacity}`);
+
+  // Incoming enemy bullet hit must NOT break stealth when ignoreBulletHits=true
+  phantom.firing = false;
+  phantom.teamId = 'blue_team';
+  const phantomHpBefore = phantom.hp;
+  const attacker = engine.spawnPlayer('Attacker', 'tank', 'red');
+  attacker.teamId = 'red_team';
+  attacker.teamColor = 'red';
+  attacker.invincibleTimer = 0;
+  attacker.x = phantom.x - 45;
+  attacker.y = phantom.y;
+  attacker.angle = 0;
+  attacker.aimWorldX = phantom.x;
+  attacker.aimWorldY = phantom.y;
+  attacker.firing = true;
+  attacker.barrelTimers = [1];
+  for (let i = 0; i < 6; i++) {
+    engine.step(1 / 60);
+    attacker.firing = false;
+  }
+  assert.ok(phantom.hp < phantomHpBefore, 'Expected enemy bullet to hit phantom');
+  assert.ok(
+    phantom.opacity <= 0.01,
+    `Enemy bullet hit must not reveal tank when ignoreBulletHits=true, got ${phantom.opacity}`,
+  );
+  // Existing shared bullet stays synced with owner opacity
+  if (bullet.active) {
+    assert.ok(bullet.opacity !== undefined && Math.abs(bullet.opacity - phantom.opacity) < 0.001);
+  }
+
+  // Control check: default ignoreBulletHits=false STILL breaks stealth on hit
+  const revealTank: TankClassConfig = {
+    ...structuredClone(validated.config),
+    id: 'custom_reveal_on_hit',
+    powers: {
+      stealth: {
+        ...validated.config.powers!.stealth!,
+        ignoreBulletHits: false,
+      },
+    },
+  };
+  engine.setActiveCustomTanks([validated.config, revealTank]);
+  const target = engine.spawnPlayer('RevealMe', revealTank.id, 'green');
+  target.teamId = 'green_team';
+  target.x = 1200;
+  target.y = 1200;
+  target.invincibleTimer = 0;
+  for (let i = 0; i < 45; i++) engine.step(1 / 60);
+  assert.ok(target.opacity <= 0.01);
+  const targetHpBefore = target.hp;
+  attacker.x = target.x - 45;
+  attacker.y = target.y;
+  attacker.angle = 0;
+  attacker.aimWorldX = target.x;
+  attacker.aimWorldY = target.y;
+  attacker.firing = true;
+  attacker.barrelTimers = [1];
+  for (let i = 0; i < 4; i++) {
+    engine.step(1 / 60);
+    attacker.firing = false;
+  }
+  assert.ok(target.hp < targetHpBefore, 'Expected enemy bullet to hit control target');
+  assert.ok(target.opacity >= 0.25, `Expected default ignoreBulletHits=false to reveal tank on hit, got ${target.opacity}`);
+});
+

@@ -1,3 +1,4 @@
+import { resolveIncompatibleEffects } from './passiveEffects.ts';
 import type {
   BarrelConfig,
   BodyShape,
@@ -2859,6 +2860,425 @@ function clampNum(v: unknown, min: number, max: number, fallback: number): numbe
   return Math.max(min, Math.min(max, v));
 }
 
+export function sanitizePowersConfig(
+  rawPowers: unknown,
+  bulletOnly = false,
+): TankClassConfig['powers'] | undefined {
+  if (!rawPowers || typeof rawPowers !== 'object') return undefined;
+  const rp = rawPowers as Record<string, unknown>;
+  const validHex = (v: unknown, fb: string) =>
+    typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? v : fb;
+  const out: NonNullable<TankClassConfig['powers']> = {};
+
+  if (rp.explodingBullets && typeof rp.explodingBullets === 'object') {
+    const eb = rp.explodingBullets as Record<string, unknown>;
+    const triggerOn =
+      eb.triggerOn === 'expire' || eb.triggerOn === 'both' || eb.triggerOn === 'hit'
+        ? eb.triggerOn
+        : 'hit';
+    out.explodingBullets = {
+      enabled: Boolean(eb.enabled),
+      radius: clampNum(eb.radius, 40, 420, 140),
+      damage: clampNum(eb.damage, 5, 250, 45),
+      color: validHex(eb.color, '#3b82f6'),
+      triggerOn,
+      friendlyFire: Boolean(eb.friendlyFire),
+    };
+  }
+  if (rp.poisonBullets && typeof rp.poisonBullets === 'object') {
+    const pb = rp.poisonBullets as Record<string, unknown>;
+    out.poisonBullets = {
+      enabled: Boolean(pb.enabled),
+      dps: clampNum(pb.dps, 1, 150, 14),
+      duration: clampNum(pb.duration, 0.5, 15, 3.5),
+      color: validHex(pb.color, '#84cc16'),
+      stacks: Boolean(pb.stacks),
+    };
+  }
+  if (!bulletOnly && rp.stealth && typeof rp.stealth === 'object') {
+    const st = rp.stealth as Record<string, unknown>;
+    out.stealth = {
+      enabled: Boolean(st.enabled),
+      delay: clampNum(st.delay, 0.1, 8, 0.8),
+      transparency: clampNum(st.transparency, 0.05, 0.995, 0.85),
+      fadeSpeed: clampNum(st.fadeSpeed, 0.2, 4, 1.2),
+      allowMoveWhileStealthed: Boolean(st.allowMoveWhileStealthed),
+      moveGraceDuration: clampNum(st.moveGraceDuration, 0.5, 12, 2.5),
+      breakOnFire: st.breakOnFire !== false,
+      ignoreBulletHits: Boolean(st.ignoreBulletHits),
+      shareBulletVisibility: Boolean(st.shareBulletVisibility),
+    };
+  }
+  if (rp.healingBullets && typeof rp.healingBullets === 'object') {
+    const hb = rp.healingBullets as Record<string, unknown>;
+    out.healingBullets = {
+      enabled: Boolean(hb.enabled),
+      healAmount: clampNum(hb.healAmount, 2, 120, 16),
+      scaleWithHealingPower: hb.scaleWithHealingPower !== false,
+      color: validHex(hb.color, '#22c55e'),
+      pierceAllies: Boolean(hb.pierceAllies),
+      canStillDamageEnemies: hb.canStillDamageEnemies !== false,
+    };
+  }
+  // --- 10 New Projectile Effects (v1.1) ---
+  if (rp.freezingBullets && typeof rp.freezingBullets === 'object') {
+    const f = rp.freezingBullets as Record<string, unknown>;
+    out.freezingBullets = {
+      enabled: Boolean(f.enabled),
+      slowAmount: clampNum(f.slowAmount, 0.15, 0.7, 0.42),
+      duration: clampNum(f.duration, 0.5, 6, 2.2),
+    };
+  }
+  if (rp.chainLightning && typeof rp.chainLightning === 'object') {
+    const cl = rp.chainLightning as Record<string, unknown>;
+    out.chainLightning = {
+      enabled: Boolean(cl.enabled),
+      range: clampNum(cl.range, 80, 340, 190),
+      maxHops: Math.round(clampNum(cl.maxHops, 1, 6, 3)),
+      damageRatio: clampNum(cl.damageRatio, 0.2, 1, 0.65),
+    };
+  }
+  if (rp.splittingBullets && typeof rp.splittingBullets === 'object') {
+    const sp = rp.splittingBullets as Record<string, unknown>;
+    out.splittingBullets = {
+      enabled: Boolean(sp.enabled),
+      count: Math.round(clampNum(sp.count, 2, 5, 3)),
+      damageRatio: clampNum(sp.damageRatio, 0.2, 0.75, 0.45),
+    };
+  }
+  if (rp.ricochetBullets && typeof rp.ricochetBullets === 'object') {
+    const rc = rp.ricochetBullets as Record<string, unknown>;
+    out.ricochetBullets = {
+      enabled: Boolean(rc.enabled),
+      bounces: Math.round(clampNum(rc.bounces, 1, 6, 3)),
+    };
+  }
+  if (rp.vampireBullets && typeof rp.vampireBullets === 'object') {
+    const v = rp.vampireBullets as Record<string, unknown>;
+    out.vampireBullets = {
+      enabled: Boolean(v.enabled),
+      healRatio: clampNum(v.healRatio, 0.05, 0.6, 0.28),
+    };
+  }
+  if (rp.gravityBullets && typeof rp.gravityBullets === 'object') {
+    const g = rp.gravityBullets as Record<string, unknown>;
+    out.gravityBullets = {
+      enabled: Boolean(g.enabled),
+      radius: clampNum(g.radius, 60, 280, 150),
+      strength: clampNum(g.strength, 80, 520, 290),
+      duration: clampNum(g.duration, 0.4, 4, 1.6),
+    };
+  }
+  if (rp.glitchBullets && typeof rp.glitchBullets === 'object') {
+    const gl = rp.glitchBullets as Record<string, unknown>;
+    out.glitchBullets = {
+      enabled: Boolean(gl.enabled),
+      duration: clampNum(gl.duration, 0.4, 4, 1.5),
+    };
+  }
+  if (rp.clusterBullets && typeof rp.clusterBullets === 'object') {
+    const cb = rp.clusterBullets as Record<string, unknown>;
+    out.clusterBullets = {
+      enabled: Boolean(cb.enabled),
+      count: Math.round(clampNum(cb.count, 3, 8, 6)),
+      damageRatio: clampNum(cb.damageRatio, 0.15, 0.65, 0.32),
+    };
+  }
+  if (rp.delayedDetonation && typeof rp.delayedDetonation === 'object') {
+    const dd = rp.delayedDetonation as Record<string, unknown>;
+    out.delayedDetonation = {
+      enabled: Boolean(dd.enabled),
+      delay: clampNum(dd.delay, 0.4, 3.5, 1.1),
+      radius: clampNum(dd.radius, 45, 260, 115),
+      damage: clampNum(dd.damage, 10, 220, 65),
+    };
+  }
+  if (rp.boomerangBullets && typeof rp.boomerangBullets === 'object') {
+    const bm = rp.boomerangBullets as Record<string, unknown>;
+    out.boomerangBullets = {
+      enabled: Boolean(bm.enabled),
+      returnAt: clampNum(bm.returnAt, 0.2, 0.7, 0.42),
+    };
+  }
+  if (!bulletOnly) {
+    // --- 10 New Tank & Support Effects (v1.1) ---
+    if (rp.damageAura && typeof rp.damageAura === 'object') {
+      const da = rp.damageAura as Record<string, unknown>;
+      out.damageAura = {
+        enabled: Boolean(da.enabled),
+        radius: clampNum(da.radius, 60, 320, 155),
+        dps: clampNum(da.dps, 5, 140, 30),
+      };
+    }
+    if (rp.droneHealingAura && typeof rp.droneHealingAura === 'object') {
+      const dha = rp.droneHealingAura as Record<string, unknown>;
+      out.droneHealingAura = {
+        enabled: Boolean(dha.enabled),
+        radius: clampNum(dha.radius, 70, 340, 185),
+        healPerSec: clampNum(dha.healPerSec, 5, 150, 36),
+      };
+    }
+    if (rp.shieldGenerator && typeof rp.shieldGenerator === 'object') {
+      const sg = rp.shieldGenerator as Record<string, unknown>;
+      out.shieldGenerator = {
+        enabled: Boolean(sg.enabled),
+        radius: clampNum(sg.radius, 80, 360, 210),
+        shieldAmount: clampNum(sg.shieldAmount, 20, 260, 90),
+        regenPerSec: clampNum(sg.regenPerSec, 4, 60, 18),
+      };
+    }
+    if (rp.deathExplosion && typeof rp.deathExplosion === 'object') {
+      const de = rp.deathExplosion as Record<string, unknown>;
+      out.deathExplosion = {
+        enabled: Boolean(de.enabled),
+        radius: clampNum(de.radius, 80, 420, 210),
+        damage: clampNum(de.damage, 20, 320, 110),
+      };
+    }
+    if (rp.teleportation && typeof rp.teleportation === 'object') {
+      const tp = rp.teleportation as Record<string, unknown>;
+      out.teleportation = {
+        enabled: Boolean(tp.enabled),
+        cooldown: clampNum(tp.cooldown, 2, 16, 7),
+        distance: clampNum(tp.distance, 90, 380, 200),
+      };
+    }
+    if (rp.decoyGenerator && typeof rp.decoyGenerator === 'object') {
+      const dg = rp.decoyGenerator as Record<string, unknown>;
+      out.decoyGenerator = {
+        enabled: Boolean(dg.enabled),
+        cooldown: clampNum(dg.cooldown, 3, 20, 9),
+        duration: clampNum(dg.duration, 2, 12, 5.5),
+        maxDecoys: Math.round(clampNum(dg.maxDecoys, 1, 3, 2)),
+      };
+    }
+    if (rp.repairDrones && typeof rp.repairDrones === 'object') {
+      const rd = rp.repairDrones as Record<string, unknown>;
+      out.repairDrones = {
+        enabled: Boolean(rd.enabled),
+        maxDrones: Math.round(clampNum(rd.maxDrones, 1, 4, 2)),
+        healPerSec: clampNum(rd.healPerSec, 8, 100, 26),
+        range: clampNum(rd.range, 160, 520, 340),
+      };
+    }
+    if (rp.mineLayer && typeof rp.mineLayer === 'object') {
+      const ml = rp.mineLayer as Record<string, unknown>;
+      out.mineLayer = {
+        enabled: Boolean(ml.enabled),
+        interval: clampNum(ml.interval, 1.2, 10, 3.4),
+        maxMines: Math.round(clampNum(ml.maxMines, 2, 10, 5)),
+        triggerRadius: clampNum(ml.triggerRadius, 32, 110, 56),
+        explosionRadius: clampNum(ml.explosionRadius, 50, 220, 115),
+        damage: clampNum(ml.damage, 15, 220, 70),
+      };
+    }
+    if (rp.orbitingShards && typeof rp.orbitingShards === 'object') {
+      const os = rp.orbitingShards as Record<string, unknown>;
+      out.orbitingShards = {
+        enabled: Boolean(os.enabled),
+        count: Math.round(clampNum(os.count, 2, 8, 4)),
+        radius: clampNum(os.radius, 42, 140, 64),
+        damage: clampNum(os.damage, 8, 120, 30),
+      };
+    }
+    if (rp.projectileInterceptors && typeof rp.projectileInterceptors === 'object') {
+      const pi = rp.projectileInterceptors as Record<string, unknown>;
+      out.projectileInterceptors = {
+        enabled: Boolean(pi.enabled),
+        count: Math.round(clampNum(pi.count, 1, 6, 3)),
+        radius: clampNum(pi.radius, 38, 120, 58),
+        rechargeTime: clampNum(pi.rechargeTime, 0.8, 8, 2.8),
+      };
+    }
+  }
+  const resolved = resolveIncompatibleEffects(out);
+  return Object.keys(resolved).length > 0 ? resolved : undefined;
+}
+
+export function createDefaultTankBarrelTemplate(id: string, overrides: Partial<BarrelConfig> = {}): BarrelConfig {
+  const def = TANK_CLASSES.tank.barrels[0];
+  return {
+    id,
+    angleOffset: 0,
+    offsetX: 0,
+    offsetY: 0,
+    length: def.length, // 42 (Default Tank)
+    width: def.width,   // 19 (Default Tank)
+    shape: 'rect',
+    delay: 0,
+    projectileType: 'bullet',
+    weaponBehavior: 'standard',
+    damageMultiplier: def.damageMultiplier, // 1
+    reloadTime: def.reloadTime,             // 0.4
+    bulletSpeed: def.bulletSpeed,           // 540
+    bulletSize: def.width * 0.5,            // 9.5
+    bulletLifespan: def.bulletLifespan,     // 2.0
+    penetration: def.penetration,           // 12
+    recoil: def.recoil,                     // 35
+    spread: def.spread,                     // 0.04
+    burstCount: def.burstCount,             // 1
+    projectileCount: def.projectileCount,   // 1
+    autoFire: false,                        // Auto Fire is OFF by default
+    isHealing: false,
+    ...overrides,
+  };
+}
+
+export function createDefaultTurretBarrels(
+  count: 1 | 2 | 3 | 4 = 1,
+): BarrelConfig[] {
+  const def = TANK_CLASSES.tank.barrels[0];
+  const mk = (idSuffix: string, overrides: Partial<BarrelConfig> = {}): BarrelConfig =>
+    createDefaultTankBarrelTemplate(`tb_${idSuffix}`, {
+      label: `Barrel ${idSuffix}`,
+      recoil: 0,
+      ...overrides,
+    });
+
+  if (count === 2) {
+    const lat = Math.max(8, Math.round(def.width * 0.62));
+    return [
+      mk('1', { offsetY: -lat }),
+      mk('2', { offsetY: lat }),
+    ];
+  }
+  if (count === 3) {
+    return [0, 1, 2].map((i) =>
+      mk(String(i + 1), { angleOffset: (i * Math.PI * 2) / 3 }),
+    );
+  }
+  if (count === 4) {
+    return [0, 1, 2, 3].map((i) =>
+      mk(String(i + 1), { angleOffset: (i * Math.PI) / 2 }),
+    );
+  }
+  return [mk('1')];
+}
+
+export function createDefaultTankTurret(
+  id: string,
+  overrides: Partial<BarrelConfig> = {},
+): BarrelConfig {
+  const def = TANK_CLASSES.tank.barrels[0];
+  return {
+    ...createDefaultTankBarrelTemplate(id, {
+      label: 'Turret',
+      shape: 'auto_turret',
+      isAutoTurret: true,
+      autoFire: false,
+      recoil: 0,
+      turretSize: 12,
+      turretBarrelCount: 1,
+      turretBarrels: createDefaultTurretBarrels(1),
+      length: def.length,
+      width: def.width,
+    }),
+    ...overrides,
+    shape: 'auto_turret',
+    isAutoTurret: true,
+  };
+}
+
+export function getEffectiveTurretBarrels(barrel: BarrelConfig): BarrelConfig[] {
+  if (Array.isArray(barrel.turretBarrels) && barrel.turretBarrels.length > 0) {
+    return barrel.turretBarrels;
+  }
+  const cnt = Math.max(1, Math.min(4, Math.round(barrel.turretBarrelCount ?? 1))) as 1 | 2 | 3 | 4;
+  return createDefaultTurretBarrels(cnt);
+}
+
+function sanitizeBarrelEntry(item: unknown, idx: number, allowTurret: boolean): BarrelConfig {
+  const rb = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+  const isTurret = allowTurret && Boolean(rb.isAutoTurret || rb.shape === 'auto_turret');
+  const rawShape = VALID_BARREL_SHAPES.includes(rb.shape as BarrelConfig['shape'])
+    ? (rb.shape as BarrelConfig['shape'])
+    : 'rect';
+  const shape = !allowTurret && rawShape === 'auto_turret' ? 'rect' : rawShape;
+  const turretBarrelCount = (() => {
+    const n = Math.round(Number(rb.turretBarrelCount));
+    if (n === 1 || n === 2 || n === 3 || n === 4) return n;
+    return isTurret ? 1 : undefined;
+  })();
+  const turretSize =
+    isTurret || typeof rb.turretSize === 'number'
+      ? clampNum(rb.turretSize, 6, 32, 12)
+      : undefined;
+  const turretBodyColor =
+    typeof rb.turretBodyColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.turretBodyColor)
+      ? rb.turretBodyColor
+      : undefined;
+  const turretBodyOutlineColor =
+    typeof rb.turretBodyOutlineColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.turretBodyOutlineColor)
+      ? rb.turretBodyOutlineColor
+      : undefined;
+  const turretBarrels =
+    allowTurret && Array.isArray(rb.turretBarrels) && rb.turretBarrels.length > 0
+      ? rb.turretBarrels.slice(0, 12).map((sub, subIdx) => sanitizeBarrelEntry(sub, subIdx, false))
+      : undefined;
+  const powers = sanitizePowersConfig(rb.powers, true);
+
+  return {
+    id: typeof rb.id === 'string' && rb.id.trim() ? rb.id.slice(0, 24) : `${allowTurret ? 'b' : 'tb'}_${idx}`,
+    angleOffset: clampNum(rb.angleOffset, -Math.PI * 2, Math.PI * 2, 0),
+    offsetX: clampNum(rb.offsetX, -40, 60, 0),
+    offsetY: clampNum(rb.offsetY, -50, 50, 0),
+    length: clampNum(rb.length, 6, 95, 42),
+    width: clampNum(rb.width, 4, 56, 19),
+    shape,
+    color: typeof rb.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.color) ? rb.color : undefined,
+    outlineColor: typeof rb.outlineColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.outlineColor) ? rb.outlineColor : undefined,
+    delay: clampNum(rb.delay, 0, 1, 0),
+    projectileType: VALID_PROJECTILES.includes(rb.projectileType as BarrelConfig['projectileType'])
+      ? (rb.projectileType as BarrelConfig['projectileType'])
+      : 'bullet',
+    weaponBehavior: VALID_BEHAVIORS.includes(rb.weaponBehavior as BarrelConfig['weaponBehavior'])
+      ? (rb.weaponBehavior as BarrelConfig['weaponBehavior'])
+      : 'standard',
+    damageMultiplier: clampNum(rb.damageMultiplier, 0, 6, 1),
+    reloadTime: clampNum(rb.reloadTime, 0.08, 5, 0.4),
+    bulletSpeed: clampNum(rb.bulletSpeed, 80, 1400, 540),
+    bulletSize: clampNum(rb.bulletSize, 3, 40, Math.max(3, clampNum(rb.width, 4, 56, 19) * 0.5)),
+    bulletSizeOverride: typeof rb.bulletSizeOverride === 'boolean' ? rb.bulletSizeOverride : undefined,
+    bulletLifespan: clampNum(rb.bulletLifespan, 0.3, 45, 2.0),
+    penetration: clampNum(rb.penetration, 1, 100, 12),
+    recoil: clampNum(rb.recoil, 0, 350, allowTurret ? 35 : 0),
+    spread: clampNum(rb.spread, 0, 1.5, 0.04),
+    burstCount: Math.round(clampNum(rb.burstCount, 1, 6, 1)),
+    projectileCount: Math.round(clampNum(rb.projectileCount, 1, 8, 1)),
+    autoFire: Boolean(rb.autoFire),
+    disableManualFire: typeof rb.disableManualFire === 'boolean' ? rb.disableManualFire : undefined,
+    isAutoTurret: isTurret,
+    turretBarrelCount,
+    turretSize,
+    turretBodyColor,
+    turretBodyOutlineColor,
+    turretBarrels,
+    powers,
+    maxDrones: Math.round(clampNum(rb.maxDrones, 1, 20, 6)),
+    bulletShape: VALID_BULLET_SHAPES.includes(rb.bulletShape as NonNullable<BarrelConfig['bulletShape']>)
+      ? (rb.bulletShape as BarrelConfig['bulletShape'])
+      : undefined,
+    bulletColor:
+      typeof rb.bulletColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.bulletColor)
+        ? rb.bulletColor
+        : undefined,
+    bulletOutlineColor:
+      typeof rb.bulletOutlineColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.bulletOutlineColor)
+        ? rb.bulletOutlineColor
+        : undefined,
+    bulletTrail: typeof rb.bulletTrail === 'boolean' ? rb.bulletTrail : undefined,
+    bulletKnockback:
+      typeof rb.bulletKnockback === 'number' ? clampNum(rb.bulletKnockback, 0, 3, 1) : undefined,
+    bulletSpin:
+      typeof rb.bulletSpin === 'number' ? clampNum(rb.bulletSpin, -12, 12, 0) : undefined,
+    isHealing: typeof rb.isHealing === 'boolean' ? rb.isHealing : undefined,
+    label: typeof rb.label === 'string' && rb.label.trim() ? rb.label.trim().slice(0, 32) : undefined,
+    groupId: typeof rb.groupId === 'string' && rb.groupId.trim() ? rb.groupId.trim().slice(0, 32) : undefined,
+    locked: typeof rb.locked === 'boolean' ? rb.locked : undefined,
+    visible: typeof rb.visible === 'boolean' ? rb.visible : undefined,
+  };
+}
+
 export function validateAndSanitizeTankConfig(input: unknown): {
   valid: boolean;
   error?: string;
@@ -2880,64 +3300,7 @@ export function validateAndSanitizeTankConfig(input: unknown): {
     return { valid: false, error: 'Tank cannot exceed 24 barrels.' };
   }
 
-  const barrels: BarrelConfig[] = raw.barrels.map((item, idx) => {
-    const rb = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-    return {
-      id: typeof rb.id === 'string' && rb.id.trim() ? rb.id.slice(0, 24) : `b_${idx}`,
-      angleOffset: clampNum(rb.angleOffset, -Math.PI * 2, Math.PI * 2, 0),
-      offsetX: clampNum(rb.offsetX, -40, 60, 0),
-      offsetY: clampNum(rb.offsetY, -50, 50, 0),
-      length: clampNum(rb.length, 10, 95, 42),
-      width: clampNum(rb.width, 4, 56, 18),
-      shape: VALID_BARREL_SHAPES.includes(rb.shape as BarrelConfig['shape'])
-        ? (rb.shape as BarrelConfig['shape'])
-        : 'rect',
-      color: typeof rb.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.color) ? rb.color : undefined,
-      outlineColor: typeof rb.outlineColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.outlineColor) ? rb.outlineColor : undefined,
-      delay: clampNum(rb.delay, 0, 1, 0),
-      projectileType: VALID_PROJECTILES.includes(rb.projectileType as BarrelConfig['projectileType'])
-        ? (rb.projectileType as BarrelConfig['projectileType'])
-        : 'bullet',
-      weaponBehavior: VALID_BEHAVIORS.includes(rb.weaponBehavior as BarrelConfig['weaponBehavior'])
-        ? (rb.weaponBehavior as BarrelConfig['weaponBehavior'])
-        : 'standard',
-      damageMultiplier: clampNum(rb.damageMultiplier, 0, 6, 1),
-      reloadTime: clampNum(rb.reloadTime, 0.08, 5, 0.42),
-      bulletSpeed: clampNum(rb.bulletSpeed, 80, 1400, 540),
-      bulletSize: clampNum(rb.bulletSize, 3, 40, Math.max(3, clampNum(rb.width, 4, 56, 18) * 0.5)),
-      bulletSizeOverride: typeof rb.bulletSizeOverride === 'boolean' ? rb.bulletSizeOverride : undefined,
-      bulletLifespan: clampNum(rb.bulletLifespan, 0.3, 45, 2.2),
-      penetration: clampNum(rb.penetration, 1, 100, 12),
-      recoil: clampNum(rb.recoil, 0, 350, 30),
-      spread: clampNum(rb.spread, 0, 1.5, 0.04),
-      burstCount: Math.round(clampNum(rb.burstCount, 1, 6, 1)),
-      projectileCount: Math.round(clampNum(rb.projectileCount, 1, 8, 1)),
-      autoFire: Boolean(rb.autoFire),
-      isAutoTurret: Boolean(rb.isAutoTurret),
-      maxDrones: Math.round(clampNum(rb.maxDrones, 1, 20, 6)),
-      bulletShape: VALID_BULLET_SHAPES.includes(rb.bulletShape as NonNullable<BarrelConfig['bulletShape']>)
-        ? (rb.bulletShape as BarrelConfig['bulletShape'])
-        : undefined,
-      bulletColor:
-        typeof rb.bulletColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.bulletColor)
-          ? rb.bulletColor
-          : undefined,
-      bulletOutlineColor:
-        typeof rb.bulletOutlineColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rb.bulletOutlineColor)
-          ? rb.bulletOutlineColor
-          : undefined,
-      bulletTrail: typeof rb.bulletTrail === 'boolean' ? rb.bulletTrail : undefined,
-      bulletKnockback:
-        typeof rb.bulletKnockback === 'number' ? clampNum(rb.bulletKnockback, 0, 3, 1) : undefined,
-      bulletSpin:
-        typeof rb.bulletSpin === 'number' ? clampNum(rb.bulletSpin, -12, 12, 0) : undefined,
-      isHealing: typeof rb.isHealing === 'boolean' ? rb.isHealing : undefined,
-      label: typeof rb.label === 'string' && rb.label.trim() ? rb.label.trim().slice(0, 32) : undefined,
-      groupId: typeof rb.groupId === 'string' && rb.groupId.trim() ? rb.groupId.trim().slice(0, 32) : undefined,
-      locked: typeof rb.locked === 'boolean' ? rb.locked : undefined,
-      visible: typeof rb.visible === 'boolean' ? rb.visible : undefined,
-    };
-  });
+  const barrels: BarrelConfig[] = raw.barrels.map((item, idx) => sanitizeBarrelEntry(item, idx, true));
 
   const bodyShape = VALID_BODY_SHAPES.includes(raw.bodyShape as BodyShape)
     ? (raw.bodyShape as BodyShape)
@@ -3065,62 +3428,7 @@ export function validateAndSanitizeTankConfig(input: unknown): {
       : undefined,
     barrels,
     abilities,
-    powers: (() => {
-      if (!raw.powers || typeof raw.powers !== 'object') return undefined;
-      const rp = raw.powers as Record<string, unknown>;
-      const validHex = (v: unknown, fb: string) =>
-        typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? v : fb;
-      const out: NonNullable<TankClassConfig['powers']> = {};
-      if (rp.explodingBullets && typeof rp.explodingBullets === 'object') {
-        const eb = rp.explodingBullets as Record<string, unknown>;
-        const triggerOn =
-          eb.triggerOn === 'expire' || eb.triggerOn === 'both' || eb.triggerOn === 'hit'
-            ? eb.triggerOn
-            : 'hit';
-        out.explodingBullets = {
-          enabled: Boolean(eb.enabled),
-          radius: clampNum(eb.radius, 40, 420, 140),
-          damage: clampNum(eb.damage, 5, 250, 45),
-          color: validHex(eb.color, '#3b82f6'),
-          triggerOn,
-          friendlyFire: Boolean(eb.friendlyFire),
-        };
-      }
-      if (rp.poisonBullets && typeof rp.poisonBullets === 'object') {
-        const pb = rp.poisonBullets as Record<string, unknown>;
-        out.poisonBullets = {
-          enabled: Boolean(pb.enabled),
-          dps: clampNum(pb.dps, 1, 150, 14),
-          duration: clampNum(pb.duration, 0.5, 15, 3.5),
-          color: validHex(pb.color, '#84cc16'),
-          stacks: Boolean(pb.stacks),
-        };
-      }
-      if (rp.stealth && typeof rp.stealth === 'object') {
-        const st = rp.stealth as Record<string, unknown>;
-        out.stealth = {
-          enabled: Boolean(st.enabled),
-          delay: clampNum(st.delay, 0.1, 8, 0.8),
-          transparency: clampNum(st.transparency, 0.05, 0.98, 0.85),
-          fadeSpeed: clampNum(st.fadeSpeed, 0.2, 4, 1.2),
-          allowMoveWhileStealthed: Boolean(st.allowMoveWhileStealthed),
-          moveGraceDuration: clampNum(st.moveGraceDuration, 0.5, 12, 2.5),
-          breakOnFire: st.breakOnFire !== false,
-        };
-      }
-      if (rp.healingBullets && typeof rp.healingBullets === 'object') {
-        const hb = rp.healingBullets as Record<string, unknown>;
-        out.healingBullets = {
-          enabled: Boolean(hb.enabled),
-          healAmount: clampNum(hb.healAmount, 2, 120, 16),
-          scaleWithHealingPower: hb.scaleWithHealingPower !== false,
-          color: validHex(hb.color, '#22c55e'),
-          pierceAllies: Boolean(hb.pierceAllies),
-          canStillDamageEnemies: hb.canStillDamageEnemies !== false,
-        };
-      }
-      return Object.keys(out).length > 0 ? out : undefined;
-    })(),
+    powers: sanitizePowersConfig(raw.powers, false),
     isHealer: typeof raw.isHealer === 'boolean' ? raw.isHealer : undefined,
     isCustom: true,
     isStarter: typeof raw.isStarter === 'boolean' ? raw.isStarter : undefined,

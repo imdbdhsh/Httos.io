@@ -4,9 +4,14 @@ import type {
   ArenaConfig,
   ChatMessage,
   CustomShapeConfig,
+  DecoyEntity,
+  DelayedChargeEntity,
   GamePackContentToggles,
+  GravityWellEntity,
   LobbyPlayerInfo,
   LobbySettings,
+  MineEntity,
+  RepairDroneEntity,
   ServerListing,
   ShapeKind,
   ShapeTypeConfig,
@@ -46,6 +51,15 @@ export interface NetworkSnapshot {
     invincibleTimer: number;
     healFlash?: number;
     poisonTimer?: number;
+    freezeTimer?: number;
+    glitchTimer?: number;
+    shieldHp?: number;
+    maxShieldHp?: number;
+    shieldFlash?: number;
+    shardAngle?: number;
+    interceptorAngle?: number;
+    interceptorCooldowns?: number[];
+    autoTurretAngles?: number[];
     activeAuraRadius?: number;
     activeAuraColor?: string;
   }>;
@@ -71,6 +85,8 @@ export interface NetworkSnapshot {
     shapeTypeEffect?: ShapeTypeVisualEffect;
     hitFlash: number;
     poisonTimer?: number;
+    freezeTimer?: number;
+    glitchTimer?: number;
     level?: number;
   }>;
   bosses: Array<{
@@ -87,6 +103,8 @@ export interface NetworkSnapshot {
     telegraphTimer: number;
     hitFlash: number;
     poisonTimer?: number;
+    freezeTimer?: number;
+    glitchTimer?: number;
     turretAngles: number[];
   }>;
   projectiles: Array<{
@@ -98,12 +116,19 @@ export interface NetworkSnapshot {
     color?: string;
     outlineColor?: string;
     isHealing?: boolean;
+    fxFlags?: number;
+    opacity?: number;
     x: number;
     y: number;
     angle: number;
     radius: number;
   }>;
   areaEffects?: AreaEffect[];
+  mines?: MineEntity[];
+  decoys?: DecoyEntity[];
+  repairDrones?: RepairDroneEntity[];
+  gravityWells?: GravityWellEntity[];
+  delayedCharges?: DelayedChargeEntity[];
   teamZones?: TeamZone[];
   teamKills?: Record<string, number>;
   killFeed: Array<{

@@ -148,11 +148,13 @@ export interface PoisonBulletsPowerConfig {
 export interface StealthPowerConfig {
   enabled: boolean;
   delay: number; // 0.1..8 s stationary before stealth starts
-  transparency: number; // 0.05..0.98 (0.85 = 85% transparent -> 0.15 opacity)
+  transparency: number; // 0.05..0.995 (0.995 = 99.5% transparent -> 0.005 opacity)
   fadeSpeed: number; // 0.2..4.0 opacity/sec
   allowMoveWhileStealthed: boolean;
   moveGraceDuration: number; // 0.5..12 s moving while keeping stealth
   breakOnFire: boolean;
+  ignoreBulletHits?: boolean; // when true, enemy bullet hits do not break stealth
+  shareBulletVisibility?: boolean; // when true, fired bullets share shooter opacity
 }
 
 export interface HealingBulletsPowerConfig {
@@ -164,11 +166,163 @@ export interface HealingBulletsPowerConfig {
   canStillDamageEnemies?: boolean;
 }
 
+// --- v1.1 New Projectile Passive Effects (10) ---
+export interface FreezingBulletsPowerConfig {
+  enabled: boolean;
+  slowAmount: number; // 0.15..0.7 (fraction speed reduction)
+  duration: number; // 0.5..6 s
+}
+
+export interface ChainLightningPowerConfig {
+  enabled: boolean;
+  range: number; // 80..340 px
+  maxHops: number; // 1..6 jumps
+  damageRatio: number; // 0.2..1.0 fraction of bullet damage
+}
+
+export interface SplittingBulletsPowerConfig {
+  enabled: boolean;
+  count: number; // 2..5 smaller projectiles
+  damageRatio: number; // 0.2..0.75
+}
+
+export interface RicochetBulletsPowerConfig {
+  enabled: boolean;
+  bounces: number; // 1..6 bounces off walls/obstacles/shapes
+}
+
+export interface VampireBulletsPowerConfig {
+  enabled: boolean;
+  healRatio: number; // 0.05..0.6 fraction of damage dealt returned as HP
+}
+
+export interface GravityBulletsPowerConfig {
+  enabled: boolean;
+  radius: number; // 60..280 px
+  strength: number; // 80..520 pull acceleration
+  duration: number; // 0.4..4 s
+}
+
+export interface GlitchBulletsPowerConfig {
+  enabled: boolean;
+  duration: number; // 0.4..4 s
+}
+
+export interface ClusterBulletsPowerConfig {
+  enabled: boolean;
+  count: number; // 3..8 radial sub-munitions
+  damageRatio: number; // 0.15..0.65
+}
+
+export interface DelayedDetonationPowerConfig {
+  enabled: boolean;
+  delay: number; // 0.4..3.5 s countdown
+  radius: number; // 45..260 px
+  damage: number; // 10..220
+}
+
+export interface BoomerangBulletsPowerConfig {
+  enabled: boolean;
+  returnAt: number; // 0.2..0.7 fraction of lifespan before returning
+}
+
+// --- v1.1 New Tank & Support Passive Effects (10) ---
+export interface DamageAuraPowerConfig {
+  enabled: boolean;
+  radius: number; // 60..320 px
+  dps: number; // 5..140
+}
+
+export interface DroneHealingAuraPowerConfig {
+  enabled: boolean;
+  radius: number; // 70..340 px
+  healPerSec: number; // 5..150 (ONLY friendly drones/swarms/minions)
+}
+
+export interface ShieldGeneratorPowerConfig {
+  enabled: boolean;
+  radius: number; // 80..360 px
+  shieldAmount: number; // 20..260 max shield HP
+  regenPerSec: number; // 4..60 shield regen/s
+}
+
+export interface DeathExplosionPowerConfig {
+  enabled: boolean;
+  radius: number; // 80..420 px
+  damage: number; // 20..320
+}
+
+export interface TeleportationPowerConfig {
+  enabled: boolean;
+  cooldown: number; // 2..16 s
+  distance: number; // 90..380 px
+}
+
+export interface DecoyGeneratorPowerConfig {
+  enabled: boolean;
+  cooldown: number; // 3..20 s
+  duration: number; // 2..12 s
+  maxDecoys: number; // 1..3
+}
+
+export interface RepairDronesPowerConfig {
+  enabled: boolean;
+  maxDrones: number; // 1..4
+  healPerSec: number; // 8..100
+  range: number; // 160..520 px
+}
+
+export interface MineLayerPowerConfig {
+  enabled: boolean;
+  interval: number; // 1.2..10 s
+  maxMines: number; // 2..10
+  triggerRadius: number; // 32..110 px
+  explosionRadius: number; // 50..220 px
+  damage: number; // 15..220
+}
+
+export interface OrbitingShardsPowerConfig {
+  enabled: boolean;
+  count: number; // 2..8
+  radius: number; // 42..140 px orbit radius
+  damage: number; // 8..120 per hit
+}
+
+export interface ProjectileInterceptorsPowerConfig {
+  enabled: boolean;
+  count: number; // 1..6
+  radius: number; // 38..120 px orbit radius
+  rechargeTime: number; // 0.8..8 s per orb
+}
+
 export interface TankPowersConfig {
+  // Existing 4 core passive powers
   explodingBullets?: ExplodingBulletsPowerConfig;
   poisonBullets?: PoisonBulletsPowerConfig;
   stealth?: StealthPowerConfig;
   healingBullets?: HealingBulletsPowerConfig;
+  // 10 New Projectile Modifications (v1.1)
+  freezingBullets?: FreezingBulletsPowerConfig;
+  chainLightning?: ChainLightningPowerConfig;
+  splittingBullets?: SplittingBulletsPowerConfig;
+  ricochetBullets?: RicochetBulletsPowerConfig;
+  vampireBullets?: VampireBulletsPowerConfig;
+  gravityBullets?: GravityBulletsPowerConfig;
+  glitchBullets?: GlitchBulletsPowerConfig;
+  clusterBullets?: ClusterBulletsPowerConfig;
+  delayedDetonation?: DelayedDetonationPowerConfig;
+  boomerangBullets?: BoomerangBulletsPowerConfig;
+  // 10 New Tank & Support Modifications (v1.1)
+  damageAura?: DamageAuraPowerConfig;
+  droneHealingAura?: DroneHealingAuraPowerConfig;
+  shieldGenerator?: ShieldGeneratorPowerConfig;
+  deathExplosion?: DeathExplosionPowerConfig;
+  teleportation?: TeleportationPowerConfig;
+  decoyGenerator?: DecoyGeneratorPowerConfig;
+  repairDrones?: RepairDronesPowerConfig;
+  mineLayer?: MineLayerPowerConfig;
+  orbitingShards?: OrbitingShardsPowerConfig;
+  projectileInterceptors?: ProjectileInterceptorsPowerConfig;
 }
 
 export type MobileControlElementId =
@@ -187,15 +341,119 @@ export interface MobileControlPlacement {
 
 export type MobileControlLayout = Record<MobileControlElementId, MobileControlPlacement>;
 
+export type AreaEffectKind =
+  | 'explosion'
+  | 'heal_aura'
+  | 'heal_pulse'
+  | 'poison_pulse'
+  | 'lightning_arc'
+  | 'vampire_trail'
+  | 'gravity_vortex'
+  | 'delayed_bomb'
+  | 'teleport_out'
+  | 'teleport_in'
+  | 'damage_aura_pulse'
+  | 'drone_heal_pulse'
+  | 'shield_pulse'
+  | 'ricochet_spark'
+  | 'freeze_burst'
+  | 'glitch_burst'
+  | 'death_shockwave'
+  | 'repair_beam'
+  | 'intercept_flash';
+
 export interface AreaEffect {
   id: string;
-  kind: 'explosion' | 'heal_aura' | 'heal_pulse' | 'poison_pulse';
+  kind: AreaEffectKind;
   x: number;
   y: number;
+  tx?: number; // optional target X for arcs/beams/siphon trails
+  ty?: number; // optional target Y for arcs/beams/siphon trails
   radius: number;
   maxRadius: number;
   color: string;
   alpha: number;
+  age: number;
+  lifespan: number;
+}
+
+export interface MineEntity {
+  id: string;
+  ownerId: string;
+  teamId: string;
+  teamColor: TeamColorId;
+  x: number;
+  y: number;
+  radius: number;
+  triggerRadius: number;
+  explosionRadius: number;
+  damage: number;
+  armTimer: number;
+  age: number;
+  lifespan: number;
+}
+
+export interface DecoyEntity {
+  id: string;
+  ownerId: string;
+  teamId: string;
+  teamColor: TeamColorId;
+  classId: string;
+  customConfig?: TankClassConfig;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  radius: number;
+  hp: number;
+  maxHp: number;
+  age: number;
+  lifespan: number;
+}
+
+export interface RepairDroneEntity {
+  id: string;
+  ownerId: string;
+  teamId: string;
+  teamColor: TeamColorId;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  radius: number;
+  healPerSec: number;
+  range: number;
+  targetId?: string;
+  beamX?: number;
+  beamY?: number;
+  age: number;
+  lifespan: number;
+}
+
+export interface GravityWellEntity {
+  id: string;
+  ownerId: string;
+  teamId: string;
+  x: number;
+  y: number;
+  radius: number;
+  strength: number;
+  age: number;
+  lifespan: number;
+}
+
+export interface DelayedChargeEntity {
+  id: string;
+  ownerId: string;
+  teamId: string;
+  x: number;
+  y: number;
+  attachedType?: 'tank' | 'shape' | 'boss';
+  attachedId?: string;
+  radius: number;
+  damage: number;
   age: number;
   lifespan: number;
 }
@@ -392,7 +650,14 @@ export interface BarrelConfig {
   burstCount: number;
   projectileCount: number; // pellets per shot
   autoFire: boolean;
+  disableManualFire?: boolean; // when true, player click/space/global auto-fire cannot trigger this barrel
   isAutoTurret?: boolean;
+  turretBarrelCount?: 1 | 2 | 3 | 4; // legacy/preset rotating turret barrel count (1..4)
+  turretSize?: number; // mini-tank turret body radius in px (default 12)
+  turretBodyColor?: string; // optional override for mini-tank body color
+  turretBodyOutlineColor?: string; // optional override for mini-tank body outline color
+  turretBarrels?: BarrelConfig[]; // customizable barrels mounted on the mini-tank turret
+  powers?: TankPowersConfig; // optional bullet powers scoped to this individual barrel or turret
   maxDrones?: number;
   bulletShape?: BulletShape;
   bulletColor?: string;
@@ -528,6 +793,7 @@ export interface TankEntity {
   barrelBurstLeft: number[];
   barrelBurstTimer: number[];
   autoTurretAngles: number[];
+  turretSubTimers?: Record<string, number>;
   hitFlash: number;
   opacity: number; // for stalker/manager/power stealth
   idleTime: number;
@@ -556,6 +822,23 @@ export interface TankEntity {
   poisonSourceId?: string;
   poisonSourceName?: string;
   healFlash?: number;
+  freezeTimer?: number;
+  freezeSlow?: number;
+  glitchTimer?: number;
+  glitchSeed?: number;
+  shieldHp?: number;
+  maxShieldHp?: number;
+  shieldFlash?: number;
+  teleportCooldown?: number;
+  decoyTimer?: number;
+  repairDroneTimer?: number;
+  mineTimer?: number;
+  shardAngle?: number;
+  interceptorAngle?: number;
+  interceptorCooldowns?: number[];
+  shardHitTargets?: Map<string, number>;
+  damageAuraTick?: number;
+  droneHealAuraTick?: number;
   recentHeals?: Array<{ sourceId: string; amount: number; time: number }>;
   activeAuraRadius?: number;
   activeAuraColor?: string;
@@ -614,6 +897,33 @@ export interface ProjectileEntity {
   explodeColor?: string;
   explodeTriggerOn?: 'hit' | 'expire' | 'both';
   explodeFriendlyFire?: boolean;
+  // v1.1 passive projectile effect properties
+  fromTurret?: boolean;
+  isSubProjectile?: boolean;
+  shareOpacity?: boolean;
+  opacity?: number;
+  freezeSlow?: number;
+  freezeDuration?: number;
+  chainRange?: number;
+  chainHops?: number;
+  chainDamageRatio?: number;
+  splitCount?: number;
+  splitDamageRatio?: number;
+  bounceLeft?: number;
+  vampireRatio?: number;
+  gravityRadius?: number;
+  gravityStrength?: number;
+  gravityDuration?: number;
+  glitchDuration?: number;
+  clusterCount?: number;
+  clusterDamageRatio?: number;
+  delayedDelay?: number;
+  delayedRadius?: number;
+  delayedDamage?: number;
+  boomerangReturnAt?: number;
+  boomerangOriginX?: number;
+  boomerangOriginY?: number;
+  boomerangReturning?: boolean;
   hitTargets?: Map<string, number>;
   targetX?: number;
   targetY?: number;
@@ -661,6 +971,9 @@ export interface ShapeEntity {
   poisonDps?: number;
   poisonSourceId?: string;
   poisonSourceName?: string;
+  freezeTimer?: number;
+  freezeSlow?: number;
+  glitchTimer?: number;
   mass?: number;
   actionTimer?: number;
   phaseTimer?: number;
@@ -703,6 +1016,9 @@ export interface BossEntity {
   poisonDps?: number;
   poisonSourceId?: string;
   poisonSourceName?: string;
+  freezeTimer?: number;
+  freezeSlow?: number;
+  glitchTimer?: number;
   turretAngles: number[];
   prevX?: number;
   prevY?: number;

@@ -44,7 +44,7 @@ import {
   rollRandomUnit,
   rollShapeType,
 } from './shapes.ts';
-import { TANK_CLASSES, getStartingTankOptions, getTankClass } from './tanks.ts';
+import { TANK_CLASSES, getEffectiveTurretBarrels, getStartingTankOptions, getTankClass } from './tanks.ts';
 import type {
   AbilityType,
   AreaEffect,
@@ -55,12 +55,17 @@ import type {
   BotDifficulty,
   BotPersonality,
   CustomShapeConfig,
+  DecoyEntity,
+  DelayedChargeEntity,
   GamePackContentToggles,
+  GravityWellEntity,
   KillFeedItem,
   LeaderboardEntry,
+  MineEntity,
   ObstacleEntity,
   Particle,
   ProjectileEntity,
+  RepairDroneEntity,
   ShapeEntity,
   ShapeKind,
   ShapeTypeConfig,
@@ -70,6 +75,7 @@ import type {
   TankAbilityConfig,
   TankClassConfig,
   TankEntity,
+  TankPowersConfig,
   TeamColorId,
   TeamZone,
 } from '../types/game.ts';
@@ -112,6 +118,11 @@ export class GameEngine {
   public projectiles: ProjectileEntity[] = [];
   public particles: Particle[] = [];
   public areaEffects: AreaEffect[] = [];
+  public mines: MineEntity[] = [];
+  public decoys: DecoyEntity[] = [];
+  public repairDrones: RepairDroneEntity[] = [];
+  public gravityWells: GravityWellEntity[] = [];
+  public delayedCharges: DelayedChargeEntity[] = [];
   public killFeed: KillFeedItem[] = [];
 
   public simTime = 0;
@@ -296,6 +307,11 @@ export class GameEngine {
     this.bosses = [];
     this.obstacles = [];
     this.areaEffects = [];
+    this.mines = [];
+    this.decoys = [];
+    this.repairDrones = [];
+    this.gravityWells = [];
+    this.delayedCharges = [];
     this.killFeed = [];
     this.botMemories.clear();
     this.teamKills.clear();
@@ -1191,6 +1207,32 @@ export class GameEngine {
       explodeColor?: string;
       explodeTriggerOn?: 'hit' | 'expire' | 'both';
       explodeFriendlyFire?: boolean;
+      fromTurret?: boolean;
+      isSubProjectile?: boolean;
+      freezeSlow?: number;
+      freezeDuration?: number;
+      chainRange?: number;
+      chainHops?: number;
+      chainDamageRatio?: number;
+      splitCount?: number;
+      splitDamageRatio?: number;
+      bounceLeft?: number;
+      vampireRatio?: number;
+      gravityRadius?: number;
+      gravityStrength?: number;
+      gravityDuration?: number;
+      glitchDuration?: number;
+      clusterCount?: number;
+      clusterDamageRatio?: number;
+      delayedDelay?: number;
+      delayedRadius?: number;
+      delayedDamage?: number;
+      boomerangReturnAt?: number;
+      boomerangOriginX?: number;
+      boomerangOriginY?: number;
+      boomerangReturning?: boolean;
+      shareOpacity?: boolean;
+      opacity?: number;
     },
   ): ProjectileEntity {
     // Find inactive slot or overwrite oldest
@@ -1248,6 +1290,32 @@ export class GameEngine {
     slot.explodeColor = opts?.explodeColor;
     slot.explodeTriggerOn = opts?.explodeTriggerOn ?? 'hit';
     slot.explodeFriendlyFire = opts?.explodeFriendlyFire ?? false;
+    slot.fromTurret = opts?.fromTurret ?? false;
+    slot.isSubProjectile = opts?.isSubProjectile ?? false;
+    slot.freezeSlow = opts?.freezeSlow;
+    slot.freezeDuration = opts?.freezeDuration;
+    slot.chainRange = opts?.chainRange;
+    slot.chainHops = opts?.chainHops;
+    slot.chainDamageRatio = opts?.chainDamageRatio;
+    slot.splitCount = opts?.splitCount;
+    slot.splitDamageRatio = opts?.splitDamageRatio;
+    slot.bounceLeft = opts?.bounceLeft;
+    slot.vampireRatio = opts?.vampireRatio;
+    slot.gravityRadius = opts?.gravityRadius;
+    slot.gravityStrength = opts?.gravityStrength;
+    slot.gravityDuration = opts?.gravityDuration;
+    slot.glitchDuration = opts?.glitchDuration;
+    slot.clusterCount = opts?.clusterCount;
+    slot.clusterDamageRatio = opts?.clusterDamageRatio;
+    slot.delayedDelay = opts?.delayedDelay;
+    slot.delayedRadius = opts?.delayedRadius;
+    slot.delayedDamage = opts?.delayedDamage;
+    slot.boomerangReturnAt = opts?.boomerangReturnAt;
+    slot.boomerangOriginX = opts?.boomerangOriginX;
+    slot.boomerangOriginY = opts?.boomerangOriginY;
+    slot.boomerangReturning = opts?.boomerangReturning ?? false;
+    slot.shareOpacity = opts?.shareOpacity ?? false;
+    slot.opacity = opts?.opacity;
     if (!slot.hitTargets) slot.hitTargets = new Map();
     else slot.hitTargets.clear();
     slot.subFireTimer = 0.28;
@@ -1289,12 +1357,16 @@ export class GameEngine {
     color: string,
     lifespan: number,
     alpha = 0.4,
+    tx?: number,
+    ty?: number,
   ): void {
     this.areaEffects.push({
       id: this.genId('fx'),
       kind,
       x,
       y,
+      tx,
+      ty,
       radius: maxRadius * 0.22,
       maxRadius,
       color,
@@ -1302,8 +1374,306 @@ export class GameEngine {
       age: 0,
       lifespan,
     });
-    if (this.areaEffects.length > 60) {
-      this.areaEffects.splice(0, this.areaEffects.length - 60);
+    if (this.areaEffects.length > 90) {
+      this.areaEffects.splice(0, this.areaEffects.length - 90);
+    }
+  }
+
+  private applyTankDamage(
+    target: TankEntity,
+    rawDamage: number,
+    sourceId: string,
+    sourceName: string,
+    sourceType: 'bot' | 'player' | 'boss' | 'shape' | 'hazard',
+  ): number {
+    if (rawDamage <= 0 || this.isTankProtected(target)) return 0;
+    let remaining = rawDamage;
+    if (target.shieldHp && target.shieldHp > 0) {
+      const absorbed = Math.min(target.shieldHp, remaining);
+      target.shieldHp = Math.max(0, target.shieldHp - absorbed);
+      remaining -= absorbed;
+      target.shieldFlash = 0.22;
+    }
+    if (remaining > 0) {
+      target.hp -= remaining;
+      target.hitFlash = Math.max(target.hitFlash, 0.08);
+    }
+    target.lastDamagedById = sourceId;
+    target.lastDamagedByName = sourceName;
+    target.lastDamagedByType = sourceType;
+    return remaining;
+  }
+
+  private isInsideEnemyTeamZone(x: number, y: number, teamId: string, teamColor: TeamColorId, radius: number): boolean {
+    const zones = this.getTeamZones();
+    for (const z of zones) {
+      if (z.teamId === teamId || z.teamColor === teamColor) continue;
+      if (x + radius > z.x && x - radius < z.x + z.width && y + radius > z.y && y - radius < z.y + z.height) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private triggerChainLightning(
+    p: ProjectileEntity,
+    startX: number,
+    startY: number,
+    initialKey: string,
+    baseDamage: number,
+    owner?: TankEntity,
+  ): void {
+    const maxHops = Math.max(1, Math.min(6, Math.round(p.chainHops ?? 0)));
+    const range = Math.max(60, p.chainRange ?? 160);
+    const ratio = Math.max(0.15, Math.min(1, p.chainDamageRatio ?? 0.55));
+    const visited = new Set<string>([initialKey]);
+    if (owner) visited.add(`tank:${owner.id}`);
+
+    let curX = startX;
+    let curY = startY;
+    let hopDmg = baseDamage * ratio;
+
+    for (let hop = 0; hop < maxHops; hop++) {
+      let bestDist = range;
+      let bestTank: TankEntity | null = null;
+      let bestShape: ShapeEntity | null = null;
+      let bestBoss: BossEntity | null = null;
+
+      for (const t of this.tanks) {
+        if (t.hp <= 0 || t.id === p.ownerId) continue;
+        if (!this.config.friendlyFire && t.teamId === p.teamId) continue;
+        if (visited.has(`tank:${t.id}`)) continue;
+        const d = Math.hypot(t.x - curX, t.y - curY);
+        if (d < bestDist) {
+          bestDist = d;
+          bestTank = t;
+          bestShape = null;
+          bestBoss = null;
+        }
+      }
+      for (const s of this.shapes) {
+        if (s.hp <= 0 || visited.has(`shape:${s.id}`)) continue;
+        const d = Math.hypot(s.x - curX, s.y - curY);
+        if (d < bestDist) {
+          bestDist = d;
+          bestShape = s;
+          bestTank = null;
+          bestBoss = null;
+        }
+      }
+      for (const b of this.bosses) {
+        if (b.hp <= 0 || visited.has(`boss:${b.id}`)) continue;
+        if (p.ownerId.startsWith('boss_')) continue;
+        const d = Math.hypot(b.x - curX, b.y - curY);
+        if (d < bestDist) {
+          bestDist = d;
+          bestBoss = b;
+          bestTank = null;
+          bestShape = null;
+        }
+      }
+
+      if (bestTank) {
+        visited.add(`tank:${bestTank.id}`);
+        this.applyTankDamage(
+          bestTank,
+          hopDmg,
+          p.ownerId,
+          owner?.name ?? 'Lightning',
+          owner ? (owner.isBot ? 'bot' : 'player') : 'hazard',
+        );
+        this.spawnAreaEffect('lightning_arc', curX, curY, bestDist, '#38bdf8', 0.24, 0.9, bestTank.x, bestTank.y);
+        curX = bestTank.x;
+        curY = bestTank.y;
+      } else if (bestShape) {
+        visited.add(`shape:${bestShape.id}`);
+        bestShape.hp -= hopDmg;
+        bestShape.hitFlash = 0.09;
+        this.spawnAreaEffect('lightning_arc', curX, curY, bestDist, '#38bdf8', 0.24, 0.9, bestShape.x, bestShape.y);
+        if (bestShape.hp <= 0) this.awardShapeKill(owner, bestShape);
+        curX = bestShape.x;
+        curY = bestShape.y;
+      } else if (bestBoss) {
+        visited.add(`boss:${bestBoss.id}`);
+        bestBoss.hp -= hopDmg;
+        bestBoss.hitFlash = 0.08;
+        this.spawnAreaEffect('lightning_arc', curX, curY, bestDist, '#38bdf8', 0.24, 0.9, bestBoss.x, bestBoss.y);
+        if (bestBoss.hp <= 0 && owner) this.awardBossKill(owner, bestBoss);
+        curX = bestBoss.x;
+        curY = bestBoss.y;
+      } else {
+        break;
+      }
+
+      hopDmg *= 0.85;
+    }
+  }
+
+  private applyProjectileHitEffects(
+    p: ProjectileEntity,
+    hitX: number,
+    hitY: number,
+    targetKind: 'tank' | 'shape' | 'boss',
+    targetId: string,
+    damageDealt: number,
+    owner?: TankEntity,
+    hitTank?: TankEntity,
+    hitShape?: ShapeEntity,
+    hitBoss?: BossEntity,
+  ): void {
+    // 1. Freezing Bullets
+    if (p.freezeDuration && p.freezeSlow) {
+      if (hitTank && !this.isTankProtected(hitTank)) {
+        hitTank.freezeTimer = Math.max(hitTank.freezeTimer ?? 0, p.freezeDuration);
+        hitTank.freezeSlow = Math.max(hitTank.freezeSlow ?? 0, p.freezeSlow);
+      } else if (hitShape) {
+        hitShape.freezeTimer = Math.max(hitShape.freezeTimer ?? 0, p.freezeDuration);
+        hitShape.freezeSlow = Math.max(hitShape.freezeSlow ?? 0, p.freezeSlow);
+      } else if (hitBoss) {
+        hitBoss.freezeTimer = Math.max(hitBoss.freezeTimer ?? 0, p.freezeDuration * 0.65);
+        hitBoss.freezeSlow = Math.max(hitBoss.freezeSlow ?? 0, p.freezeSlow * 0.5);
+      }
+      this.spawnAreaEffect('freeze_burst', hitX, hitY, Math.max(24, p.radius * 3), '#38bdf8', 0.32, 0.72);
+    }
+
+    // 2. Chain Lightning
+    if (p.chainHops && p.chainHops > 0 && p.chainRange) {
+      this.triggerChainLightning(p, hitX, hitY, `${targetKind}:${targetId}`, Math.max(1, damageDealt), owner);
+    }
+
+    // 3. Splitting Bullets (never recurse on sub-projectiles)
+    if (!p.isSubProjectile && p.splitCount && p.splitCount > 0) {
+      const cnt = Math.max(2, Math.min(5, Math.round(p.splitCount)));
+      const ratio = Math.max(0.15, Math.min(0.8, p.splitDamageRatio ?? 0.45));
+      const baseAngle = Math.atan2(p.vy, p.vx);
+      const fanSpread = Math.min(1.4, 0.42 * cnt);
+      for (let k = 0; k < cnt; k++) {
+        const off = cnt === 1 ? 0 : ((k / (cnt - 1)) - 0.5) * fanSpread;
+        const child = this.spawnProjectile(
+          p.ownerId,
+          p.teamId,
+          p.teamColor,
+          hitX + Math.cos(baseAngle + off) * (p.radius + 4),
+          hitY + Math.sin(baseAngle + off) * (p.radius + 4),
+          baseAngle + off,
+          Math.max(260, p.speed * 0.92),
+          Math.min(p.radius, Math.max(3, p.radius * 0.62)),
+          p.damage * ratio,
+          Math.max(4, p.maxHp * 0.5),
+          Math.max(0.4, p.lifespan * 0.55),
+          p.knockback * 0.5,
+          'bullet',
+          'standard',
+          p.barrelIdx,
+          {
+            color: p.color || '#facc15',
+            outlineColor: p.outlineColor,
+            trail: true,
+            isSubProjectile: true,
+            shareOpacity: p.shareOpacity,
+            opacity: p.opacity,
+            freezeSlow: p.freezeSlow,
+            freezeDuration: p.freezeDuration,
+            vampireRatio: p.vampireRatio,
+            glitchDuration: p.glitchDuration,
+          },
+        );
+        this.markProjectileHit(child, targetId);
+      }
+    }
+
+    // 5. Vampire Bullets
+    if (p.vampireRatio && p.vampireRatio > 0 && owner && owner.hp > 0 && damageDealt > 0) {
+      const healAmt = damageDealt * p.vampireRatio;
+      if (owner.hp < owner.maxHp) {
+        this.applyHealing(owner.id, owner, healAmt, 1);
+      }
+      this.spawnAreaEffect('vampire_trail', hitX, hitY, Math.hypot(owner.x - hitX, owner.y - hitY), '#ef4444', 0.28, 0.85, owner.x, owner.y);
+    }
+
+    // 6. Gravity Bullets
+    if (!p.isSubProjectile && p.gravityRadius && p.gravityStrength && p.gravityDuration) {
+      this.gravityWells.push({
+        id: this.genId('grav'),
+        ownerId: p.ownerId,
+        teamId: p.teamId,
+        x: hitX,
+        y: hitY,
+        radius: p.gravityRadius,
+        strength: p.gravityStrength,
+        age: 0,
+        lifespan: p.gravityDuration,
+      });
+      if (this.gravityWells.length > 16) this.gravityWells.shift();
+      this.spawnAreaEffect('gravity_vortex', hitX, hitY, p.gravityRadius, '#9333ea', Math.min(0.9, p.gravityDuration), 0.55);
+    }
+
+    // 7. Glitch Bullets
+    if (p.glitchDuration && p.glitchDuration > 0) {
+      if (hitTank && !this.isTankProtected(hitTank)) {
+        hitTank.glitchTimer = Math.max(hitTank.glitchTimer ?? 0, p.glitchDuration);
+        hitTank.glitchSeed = Math.random() * 100;
+      } else if (hitShape) {
+        hitShape.glitchTimer = Math.max(hitShape.glitchTimer ?? 0, p.glitchDuration);
+      } else if (hitBoss) {
+        hitBoss.glitchTimer = Math.max(hitBoss.glitchTimer ?? 0, p.glitchDuration * 0.6);
+      }
+      this.spawnAreaEffect('glitch_burst', hitX, hitY, Math.max(26, p.radius * 3.2), '#06b6d4', 0.3, 0.78);
+    }
+
+    // 8. Cluster Bullets (radial ring, never re-cluster)
+    if (!p.isSubProjectile && p.clusterCount && p.clusterCount > 0) {
+      const cnt = Math.max(3, Math.min(8, Math.round(p.clusterCount)));
+      const ratio = Math.max(0.15, Math.min(0.7, p.clusterDamageRatio ?? 0.35));
+      for (let k = 0; k < cnt; k++) {
+        const a = (k * Math.PI * 2) / cnt;
+        const child = this.spawnProjectile(
+          p.ownerId,
+          p.teamId,
+          p.teamColor,
+          hitX + Math.cos(a) * (p.radius + 4),
+          hitY + Math.sin(a) * (p.radius + 4),
+          a,
+          Math.max(240, p.speed * 0.78),
+          Math.min(p.radius, Math.max(3, p.radius * 0.58)),
+          p.damage * ratio,
+          Math.max(4, p.maxHp * 0.45),
+          0.65,
+          p.knockback * 0.4,
+          'bullet',
+          'standard',
+          p.barrelIdx,
+          {
+            color: '#f97316',
+            trail: true,
+            isSubProjectile: true,
+            shareOpacity: p.shareOpacity,
+            opacity: p.opacity,
+            freezeSlow: p.freezeSlow,
+            freezeDuration: p.freezeDuration,
+            glitchDuration: p.glitchDuration,
+          },
+        );
+        this.markProjectileHit(child, targetId);
+      }
+    }
+
+    // 9. Delayed Detonation
+    if (!p.isSubProjectile && p.delayedDelay && p.delayedRadius && p.delayedDamage) {
+      this.delayedCharges.push({
+        id: this.genId('chg'),
+        ownerId: p.ownerId,
+        teamId: p.teamId,
+        x: hitX,
+        y: hitY,
+        attachedType: targetKind,
+        attachedId: targetId,
+        radius: p.delayedRadius,
+        damage: p.delayedDamage,
+        age: 0,
+        lifespan: p.delayedDelay,
+      });
+      if (this.delayedCharges.length > 40) this.delayedCharges.shift();
     }
   }
 
@@ -1327,11 +1697,14 @@ export class GameEngine {
       const dist = Math.hypot(target.x - x, target.y - y);
       if (dist <= radius + target.radius) {
         if (!this.isTankProtected(target)) {
-          target.hp -= damage;
+          this.applyTankDamage(
+            target,
+            damage,
+            sourceId,
+            sourceTank?.name ?? 'Explosion',
+            sourceTank ? (sourceTank.isBot ? 'bot' : 'player') : 'hazard',
+          );
           target.hitFlash = 0.12;
-          target.lastDamagedById = sourceId;
-          target.lastDamagedByName = sourceTank?.name ?? 'Explosion';
-          target.lastDamagedByType = sourceTank ? (sourceTank.isBot ? 'bot' : 'player') : 'hazard';
         }
         if (!target.godMode) {
           const ang = Math.atan2(target.y - y, target.x - x);
@@ -1641,13 +2014,20 @@ export class GameEngine {
     // 5. Update projectiles (steering, rockets, minions, lifespan)
     this.updateProjectiles(simDt);
 
+    // 5b. Update v1.1 passive world entities
+    this.updateGravityWells(simDt);
+    this.updateMines(simDt);
+    this.updateDecoys(simDt);
+    this.updateRepairDrones(simDt);
+    this.updateDelayedCharges(simDt);
+
     // 6. Spatial hash collisions
     this.resolveCollisions(simDt);
 
     // 7. Cleanup dead entities & handle respawns
     this.handleDeathsAndRespawns(simDt);
 
-    // 8. Update transient area effects (blue explosions, healing/poison pulses)
+    // 8. Update transient area effects (blue explosions, healing/poison pulses, arcs, beams)
     for (let i = this.areaEffects.length - 1; i >= 0; i--) {
       const fx = this.areaEffects[i];
       fx.age += simDt;
@@ -1661,6 +2041,189 @@ export class GameEngine {
     }
   }
 
+  private updateGravityWells(dt: number): void {
+    for (let i = this.gravityWells.length - 1; i >= 0; i--) {
+      const w = this.gravityWells[i];
+      w.age += dt;
+      if (w.age >= w.lifespan) {
+        this.gravityWells.splice(i, 1);
+        continue;
+      }
+      const rSq = w.radius * w.radius;
+      for (const t of this.tanks) {
+        if (t.hp <= 0 || t.id === w.ownerId || t.godMode) continue;
+        if (!this.config.friendlyFire && t.teamId === w.teamId) continue;
+        const dx = w.x - t.x;
+        const dy = w.y - t.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 16 && dSq <= rSq) {
+          const d = Math.sqrt(dSq);
+          const pull = w.strength * (1 - d / w.radius * 0.45) * dt;
+          t.vx += (dx / d) * pull;
+          t.vy += (dy / d) * pull;
+        }
+      }
+      for (const s of this.shapes) {
+        if (s.hp <= 0) continue;
+        const dx = w.x - s.x;
+        const dy = w.y - s.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 16 && dSq <= rSq) {
+          const d = Math.sqrt(dSq);
+          const pull = (w.strength * 0.8 / Math.max(1, s.mass ?? 1)) * dt;
+          s.vx += (dx / d) * pull;
+          s.vy += (dy / d) * pull;
+        }
+      }
+      for (const p of this.projectiles) {
+        if (!p.active || p.ownerId === w.ownerId) continue;
+        if (!this.config.friendlyFire && p.teamId === w.teamId) continue;
+        const dx = w.x - p.x;
+        const dy = w.y - p.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 16 && dSq <= rSq) {
+          const d = Math.sqrt(dSq);
+          const pull = w.strength * 1.4 * dt;
+          p.vx += (dx / d) * pull;
+          p.vy += (dy / d) * pull;
+        }
+      }
+    }
+  }
+
+  private updateMines(dt: number): void {
+    for (let i = this.mines.length - 1; i >= 0; i--) {
+      const m = this.mines[i];
+      m.age += dt;
+      if (m.armTimer > 0) m.armTimer = Math.max(0, m.armTimer - dt);
+      if (m.age >= m.lifespan) {
+        this.mines.splice(i, 1);
+        continue;
+      }
+      if (m.armTimer > 0) continue;
+      let triggered = false;
+      for (const t of this.tanks) {
+        if (t.hp <= 0 || t.id === m.ownerId) continue;
+        if (!this.config.friendlyFire && t.teamId === m.teamId) continue;
+        if (Math.hypot(t.x - m.x, t.y - m.y) <= m.triggerRadius + t.radius) {
+          triggered = true;
+          break;
+        }
+      }
+      if (!triggered) {
+        for (const b of this.bosses) {
+          if (b.hp <= 0) continue;
+          if (Math.hypot(b.x - m.x, b.y - m.y) <= m.triggerRadius + b.radius) {
+            triggered = true;
+            break;
+          }
+        }
+      }
+      if (triggered) {
+        const owner = this.tanks.find((t) => t.id === m.ownerId);
+        this.triggerExplosion(m.x, m.y, m.explosionRadius, m.damage, owner, '#ef4444');
+        this.mines.splice(i, 1);
+      }
+    }
+  }
+
+  private updateDecoys(dt: number): void {
+    for (let i = this.decoys.length - 1; i >= 0; i--) {
+      const d = this.decoys[i];
+      d.age += dt;
+      if (d.age >= d.lifespan || d.hp <= 0) {
+        this.decoys.splice(i, 1);
+        continue;
+      }
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      d.angle += 0.4 * dt;
+      clampToArena(d, this.config.width, this.config.height, 0.8);
+    }
+  }
+
+  private updateRepairDrones(dt: number): void {
+    for (let i = this.repairDrones.length - 1; i >= 0; i--) {
+      const d = this.repairDrones[i];
+      d.age += dt;
+      const owner = this.tanks.find((t) => t.id === d.ownerId && t.hp > 0);
+      if (d.age >= d.lifespan || !owner) {
+        this.repairDrones.splice(i, 1);
+        continue;
+      }
+      // Locate most-injured friendly tank within range (excluding full HP)
+      let bestAlly: TankEntity | null = null;
+      let bestScore = Infinity;
+      for (const ally of this.tanks) {
+        if (ally.hp <= 0 || ally.hp >= ally.maxHp) continue;
+        if (ally.teamId !== d.teamId) continue;
+        const dist = Math.hypot(ally.x - owner.x, ally.y - owner.y);
+        if (dist <= d.range + 160) {
+          const hpRatio = ally.hp / Math.max(1, ally.maxHp);
+          if (hpRatio < bestScore) {
+            bestScore = hpRatio;
+            bestAlly = ally;
+          }
+        }
+      }
+      let tx = owner.x + Math.cos(this.simTime * 1.9 + i * 2.1) * (owner.radius + 48);
+      let ty = owner.y + Math.sin(this.simTime * 1.9 + i * 2.1) * (owner.radius + 48);
+      d.targetId = undefined;
+      d.beamX = undefined;
+      d.beamY = undefined;
+      if (bestAlly) {
+        const ang = Math.atan2(d.y - bestAlly.y, d.x - bestAlly.x);
+        tx = bestAlly.x + Math.cos(ang) * (bestAlly.radius + 44);
+        ty = bestAlly.y + Math.sin(ang) * (bestAlly.radius + 44);
+        const distToAlly = Math.hypot(bestAlly.x - d.x, bestAlly.y - d.y);
+        if (distToAlly <= 135 + bestAlly.radius) {
+          this.applyHealing(d.ownerId, bestAlly, d.healPerSec * dt, dt);
+          d.targetId = bestAlly.id;
+          d.beamX = bestAlly.x;
+          d.beamY = bestAlly.y;
+        }
+      }
+      const dx = tx - d.x;
+      const dy = ty - d.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 6) {
+        const spd = Math.min(260, dist * 3.8);
+        d.vx = (dx / dist) * spd;
+        d.vy = (dy / dist) * spd;
+        d.angle = Math.atan2(dy, dx);
+      } else {
+        d.vx *= 0.85;
+        d.vy *= 0.85;
+      }
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      clampToArena(d, this.config.width, this.config.height, 0.5);
+    }
+  }
+
+  private updateDelayedCharges(dt: number): void {
+    for (let i = this.delayedCharges.length - 1; i >= 0; i--) {
+      const c = this.delayedCharges[i];
+      c.age += dt;
+      if (c.attachedType === 'tank' && c.attachedId) {
+        const t = this.tanks.find((x) => x.id === c.attachedId && x.hp > 0);
+        if (t) { c.x = t.x; c.y = t.y; }
+      } else if (c.attachedType === 'shape' && c.attachedId) {
+        const s = this.shapes.find((x) => x.id === c.attachedId && x.hp > 0);
+        if (s) { c.x = s.x; c.y = s.y; }
+      } else if (c.attachedType === 'boss' && c.attachedId) {
+        const b = this.bosses.find((x) => x.id === c.attachedId && x.hp > 0);
+        if (b) { c.x = b.x; c.y = b.y; }
+      }
+      if (c.age >= c.lifespan) {
+        const owner = this.tanks.find((t) => t.id === c.ownerId);
+        this.spawnAreaEffect('delayed_bomb', c.x, c.y, c.radius, '#f97316', 0.42, 0.6);
+        this.triggerExplosion(c.x, c.y, c.radius, c.damage, owner, '#f97316');
+        this.delayedCharges.splice(i, 1);
+      }
+    }
+  }
+
   private updateTank(tank: TankEntity, dt: number): void {
     if (tank.hp <= 0 && !tank.godMode && !tank.infiniteHp) return;
 
@@ -1669,6 +2232,10 @@ export class GameEngine {
     if (tank.invincibleTimer > 0) tank.invincibleTimer = Math.max(0, tank.invincibleTimer - dt);
     if (tank.hitFlash > 0) tank.hitFlash = Math.max(0, tank.hitFlash - dt);
     if (tank.healFlash && tank.healFlash > 0) tank.healFlash = Math.max(0, tank.healFlash - dt);
+    if (tank.freezeTimer && tank.freezeTimer > 0) tank.freezeTimer = Math.max(0, tank.freezeTimer - dt);
+    if (tank.glitchTimer && tank.glitchTimer > 0) tank.glitchTimer = Math.max(0, tank.glitchTimer - dt);
+    if (tank.shieldFlash && tank.shieldFlash > 0) tank.shieldFlash = Math.max(0, tank.shieldFlash - dt);
+    if (tank.teleportCooldown && tank.teleportCooldown > 0) tank.teleportCooldown = Math.max(0, tank.teleportCooldown - dt);
 
     // Ability cooldown & interval ticks
     if (tank.abilityCooldowns) {
@@ -1696,13 +2263,14 @@ export class GameEngine {
     if (tank.poisonTimer && tank.poisonTimer > 0) {
       tank.poisonTimer = Math.max(0, tank.poisonTimer - dt);
       if (!this.isTankProtected(tank) && (tank.poisonDps ?? 0) > 0) {
-        tank.hp -= (tank.poisonDps ?? 0) * dt;
-        if (tank.poisonSourceId) {
-          tank.lastDamagedById = tank.poisonSourceId;
-          tank.lastDamagedByName = tank.poisonSourceName ?? 'Poison';
-          const poisonSrc = this.tanks.find((t) => t.id === tank.poisonSourceId);
-          tank.lastDamagedByType = poisonSrc ? (poisonSrc.isBot ? 'bot' : 'player') : 'hazard';
-        }
+        const poisonSrc = tank.poisonSourceId ? this.tanks.find((t) => t.id === tank.poisonSourceId) : undefined;
+        this.applyTankDamage(
+          tank,
+          (tank.poisonDps ?? 0) * dt,
+          tank.poisonSourceId ?? 'poison',
+          tank.poisonSourceName ?? 'Poison',
+          poisonSrc ? (poisonSrc.isBot ? 'bot' : 'player') : 'hazard',
+        );
       }
     }
 
@@ -1735,6 +2303,268 @@ export class GameEngine {
       tank.activeAuraColor = undefined;
     }
 
+    // --- v1.1 Tank & Support Passive Effects (10) ---
+    const powers = cls.powers;
+    if (powers?.damageAura?.enabled) {
+      const da = powers.damageAura;
+      tank.damageAuraTick = (tank.damageAuraTick ?? 0) - dt;
+      if (tank.damageAuraTick <= 0) {
+        tank.damageAuraTick = 0.25;
+        const tickDmg = da.dps * 0.25;
+        this.spawnAreaEffect('damage_aura_pulse', tank.x, tank.y, da.radius, '#ef4444', 0.26, 0.28);
+        for (const other of this.tanks) {
+          if (other.hp <= 0 || other.id === tank.id) continue;
+          if (!this.config.friendlyFire && other.teamId === tank.teamId) continue;
+          if (Math.hypot(other.x - tank.x, other.y - tank.y) <= da.radius + other.radius) {
+            this.applyTankDamage(other, tickDmg, tank.id, tank.name, tank.isBot ? 'bot' : 'player');
+          }
+        }
+        for (const shape of this.shapes) {
+          if (shape.hp <= 0) continue;
+          if (Math.hypot(shape.x - tank.x, shape.y - tank.y) <= da.radius + shape.radius) {
+            shape.hp -= tickDmg;
+            shape.hitFlash = Math.max(shape.hitFlash, 0.05);
+            if (shape.hp <= 0) this.awardShapeKill(tank, shape);
+          }
+        }
+        for (const boss of this.bosses) {
+          if (boss.hp <= 0) continue;
+          if (Math.hypot(boss.x - tank.x, boss.y - tank.y) <= da.radius + boss.radius) {
+            boss.hp -= tickDmg;
+            boss.hitFlash = Math.max(boss.hitFlash, 0.05);
+            if (boss.hp <= 0) this.awardBossKill(tank, boss);
+          }
+        }
+      }
+    }
+
+    // Drone Healing Aura: heals ONLY friendly drones/swarms/minions (NEVER players, tanks, shapes, or bosses!)
+    if (powers?.droneHealingAura?.enabled) {
+      const dha = powers.droneHealingAura;
+      tank.droneHealAuraTick = (tank.droneHealAuraTick ?? 0) - dt;
+      let pulseNow = false;
+      if (tank.droneHealAuraTick <= 0) {
+        tank.droneHealAuraTick = 0.25;
+        pulseNow = true;
+      }
+      for (const proj of this.projectiles) {
+        if (!proj.active) continue;
+        if (proj.type !== 'drone' && proj.type !== 'swarm' && proj.type !== 'minion') continue;
+        if (proj.teamId !== tank.teamId) continue;
+        if (proj.hp >= proj.maxHp) continue;
+        if (Math.hypot(proj.x - tank.x, proj.y - tank.y) <= dha.radius + proj.radius) {
+          proj.hp = Math.min(proj.maxHp, proj.hp + dha.healPerSec * dt);
+        }
+      }
+      if (pulseNow) {
+        this.spawnAreaEffect('drone_heal_pulse', tank.x, tank.y, dha.radius, '#10b981', 0.35, 0.22);
+      }
+    }
+
+    // Shield Generator: protective blue shields around nearby friendly teammates
+    if (powers?.shieldGenerator?.enabled) {
+      const sg = powers.shieldGenerator;
+      for (const other of this.tanks) {
+        if (other.hp <= 0 || other.teamId !== tank.teamId) continue;
+        if (Math.hypot(other.x - tank.x, other.y - tank.y) <= sg.radius + other.radius) {
+          const prevMax = other.maxShieldHp ?? 0;
+          if (sg.shieldAmount > prevMax) {
+            other.maxShieldHp = sg.shieldAmount;
+          } else if (!other.maxShieldHp) {
+            other.maxShieldHp = sg.shieldAmount;
+          }
+          const cap = Math.max(other.maxShieldHp, sg.shieldAmount);
+          other.shieldHp = Math.min(cap, (other.shieldHp ?? 0) + sg.regenPerSec * dt);
+        }
+      }
+    }
+
+    // Teleportation: periodically warp toward aim direction while respecting arena walls & enemy team zones
+    if (powers?.teleportation?.enabled && !tank.isRemote) {
+      const tp = powers.teleportation;
+      if ((tank.teleportCooldown ?? 0) <= 0 && (tank.firing || Math.hypot(tank.moveX, tank.moveY) > 0.2)) {
+        tank.teleportCooldown = tp.cooldown;
+        const aimAngle = Math.atan2(tank.aimWorldY - tank.y, tank.aimWorldX - tank.x);
+        const rawX = Math.max(tank.radius + 16, Math.min(this.config.width - tank.radius - 16, tank.x + Math.cos(aimAngle) * tp.distance));
+        const rawY = Math.max(tank.radius + 16, Math.min(this.config.height - tank.radius - 16, tank.y + Math.sin(aimAngle) * tp.distance));
+        if (!this.isInsideEnemyTeamZone(rawX, rawY, tank.teamId, tank.teamColor, tank.radius)) {
+          this.spawnAreaEffect('teleport_out', tank.x, tank.y, tank.radius * 2.2, '#38bdf8', 0.35, 0.8);
+          tank.x = rawX;
+          tank.y = rawY;
+          this.spawnAreaEffect('teleport_in', tank.x, tank.y, tank.radius * 2.2, '#a855f7', 0.35, 0.8);
+        }
+      }
+    }
+
+    // Decoy Generator: capped semi-transparent tank clones
+    if (powers?.decoyGenerator?.enabled) {
+      const dg = powers.decoyGenerator;
+      tank.decoyTimer = (tank.decoyTimer ?? dg.cooldown) - dt;
+      if (tank.decoyTimer <= 0) {
+        tank.decoyTimer = dg.cooldown;
+        const owned = this.decoys.filter((d) => d.ownerId === tank.id).length;
+        if (owned < dg.maxDecoys) {
+          const offsetAng = Math.random() * Math.PI * 2;
+          this.decoys.push({
+            id: this.genId('dec'),
+            ownerId: tank.id,
+            teamId: tank.teamId,
+            teamColor: tank.teamColor,
+            classId: tank.classId,
+            customConfig: tank.customConfig,
+            x: Math.max(60, Math.min(this.config.width - 60, tank.x + Math.cos(offsetAng) * 42)),
+            y: Math.max(60, Math.min(this.config.height - 60, tank.y + Math.sin(offsetAng) * 42)),
+            vx: Math.cos(offsetAng) * 85,
+            vy: Math.sin(offsetAng) * 85,
+            angle: tank.angle,
+            radius: tank.radius,
+            hp: Math.max(20, tank.maxHp * 0.3),
+            maxHp: Math.max(20, tank.maxHp * 0.3),
+            age: 0,
+            lifespan: dg.duration,
+          });
+        }
+      }
+    }
+
+    // Repair Drones: capped mechanical drones healing teammates
+    if (powers?.repairDrones?.enabled) {
+      const rd = powers.repairDrones;
+      tank.repairDroneTimer = (tank.repairDroneTimer ?? 0.5) - dt;
+      if (tank.repairDroneTimer <= 0) {
+        tank.repairDroneTimer = 2.0;
+        const owned = this.repairDrones.filter((d) => d.ownerId === tank.id).length;
+        if (owned < rd.maxDrones) {
+          this.repairDrones.push({
+            id: this.genId('rdr'),
+            ownerId: tank.id,
+            teamId: tank.teamId,
+            teamColor: tank.teamColor,
+            x: tank.x + (Math.random() - 0.5) * 40,
+            y: tank.y + (Math.random() - 0.5) * 40,
+            vx: 0,
+            vy: 0,
+            angle: tank.angle,
+            radius: 10,
+            healPerSec: rd.healPerSec,
+            range: rd.range,
+            age: 0,
+            lifespan: 30,
+          });
+        }
+      }
+    }
+
+    // Mine Layer: drop proximity mines along movement path
+    if (powers?.mineLayer?.enabled) {
+      const ml = powers.mineLayer;
+      tank.mineTimer = (tank.mineTimer ?? ml.interval) - dt;
+      if (tank.mineTimer <= 0) {
+        tank.mineTimer = ml.interval;
+        const owned = this.mines.filter((m) => m.ownerId === tank.id);
+        if (owned.length >= ml.maxMines) {
+          const oldest = owned[0];
+          const idx = this.mines.indexOf(oldest);
+          if (idx >= 0) this.mines.splice(idx, 1);
+        }
+        this.mines.push({
+          id: this.genId('mine'),
+          ownerId: tank.id,
+          teamId: tank.teamId,
+          teamColor: tank.teamColor,
+          x: tank.x,
+          y: tank.y,
+          radius: 13,
+          triggerRadius: ml.triggerRadius,
+          explosionRadius: ml.explosionRadius,
+          damage: ml.damage,
+          armTimer: 0.6,
+          age: 0,
+          lifespan: 24,
+        });
+      }
+    }
+
+    // Orbiting Shards: rotating geometric blades damaging enemies on contact
+    if (powers?.orbitingShards?.enabled) {
+      const os = powers.orbitingShards;
+      tank.shardAngle = (tank.shardAngle ?? 0) + dt * 2.8;
+      if (!tank.shardHitTargets) tank.shardHitTargets = new Map();
+      const cnt = Math.max(2, Math.min(8, Math.round(os.count)));
+      const orbitR = Math.max(tank.radius + 14, os.radius);
+      for (let k = 0; k < cnt; k++) {
+        const ang = tank.shardAngle + (k * Math.PI * 2) / cnt;
+        const sx = tank.x + Math.cos(ang) * orbitR;
+        const sy = tank.y + Math.sin(ang) * orbitR;
+        for (const other of this.tanks) {
+          if (other.hp <= 0 || other.id === tank.id) continue;
+          if (!this.config.friendlyFire && other.teamId === tank.teamId) continue;
+          if (Math.hypot(other.x - sx, other.y - sy) <= other.radius + 11) {
+            const key = `tank:${other.id}`;
+            if ((tank.shardHitTargets.get(key) ?? 0) <= this.simTime) {
+              tank.shardHitTargets.set(key, this.simTime + 0.45);
+              this.applyTankDamage(other, os.damage, tank.id, tank.name, tank.isBot ? 'bot' : 'player');
+            }
+          }
+        }
+        for (const shape of this.shapes) {
+          if (shape.hp <= 0) continue;
+          if (Math.hypot(shape.x - sx, shape.y - sy) <= shape.radius + 11) {
+            const key = `shape:${shape.id}`;
+            if ((tank.shardHitTargets.get(key) ?? 0) <= this.simTime) {
+              tank.shardHitTargets.set(key, this.simTime + 0.35);
+              shape.hp -= os.damage;
+              shape.hitFlash = 0.08;
+              if (shape.hp <= 0) this.awardShapeKill(tank, shape);
+            }
+          }
+        }
+        for (const boss of this.bosses) {
+          if (boss.hp <= 0) continue;
+          if (Math.hypot(boss.x - sx, boss.y - sy) <= boss.radius + 11) {
+            const key = `boss:${boss.id}`;
+            if ((tank.shardHitTargets.get(key) ?? 0) <= this.simTime) {
+              tank.shardHitTargets.set(key, this.simTime + 0.4);
+              boss.hp -= os.damage;
+              boss.hitFlash = 0.07;
+              if (boss.hp <= 0) this.awardBossKill(tank, boss);
+            }
+          }
+        }
+      }
+    }
+
+    // Projectile Interceptors: orbiting cyan orbs that destroy incoming enemy projectiles
+    if (powers?.projectileInterceptors?.enabled) {
+      const pi = powers.projectileInterceptors;
+      const cnt = Math.max(1, Math.min(6, Math.round(pi.count)));
+      tank.interceptorAngle = (tank.interceptorAngle ?? 0) - dt * 2.2;
+      if (!tank.interceptorCooldowns || tank.interceptorCooldowns.length !== cnt) {
+        tank.interceptorCooldowns = Array.from({ length: cnt }, () => 0);
+      }
+      const orbitR = Math.max(tank.radius + 12, pi.radius);
+      for (let k = 0; k < cnt; k++) {
+        if (tank.interceptorCooldowns[k] > 0) {
+          tank.interceptorCooldowns[k] = Math.max(0, tank.interceptorCooldowns[k] - dt);
+          continue;
+        }
+        const ang = tank.interceptorAngle + (k * Math.PI * 2) / cnt;
+        const ox = tank.x + Math.cos(ang) * orbitR;
+        const oy = tank.y + Math.sin(ang) * orbitR;
+        for (const proj of this.projectiles) {
+          if (!proj.active || proj.ownerId === tank.id) continue;
+          if (!this.config.friendlyFire && proj.teamId === tank.teamId) continue;
+          if (proj.type === 'drone' || proj.type === 'minion' || proj.type === 'swarm') continue;
+          if (Math.hypot(proj.x - ox, proj.y - oy) <= proj.radius + 12) {
+            proj.active = false;
+            tank.interceptorCooldowns[k] = pi.rechargeTime;
+            this.spawnAreaEffect('intercept_flash', ox, oy, 22, '#22d3ee', 0.22, 0.85);
+            break;
+          }
+        }
+      }
+    }
+
     if (tank.godMode || tank.infiniteHp) {
       tank.hp = tank.maxHp;
     } else if (tank.hp < tank.maxHp) {
@@ -1742,11 +2572,22 @@ export class GameEngine {
       tank.hp = Math.min(tank.maxHp, tank.hp + regen * dt);
     }
 
-    // Slower, smoother, floatier movement with gradual acceleration & momentum
-    const moveSpeed = computeMoveSpeed(tank.level, tank.stats, cls);
+    // Slower, smoother, floatier movement with gradual acceleration & momentum (affected by Freeze & Glitch)
+    const baseMoveSpeed = computeMoveSpeed(tank.level, tank.stats, cls);
+    const freezeMult = tank.freezeTimer && tank.freezeTimer > 0 ? Math.max(0.25, 1 - (tank.freezeSlow ?? 0.35)) : 1;
+    const moveSpeed = baseMoveSpeed * freezeMult;
     const mag = Math.hypot(tank.moveX, tank.moveY);
-    const nx = mag > 1 ? tank.moveX / mag : tank.moveX;
-    const ny = mag > 1 ? tank.moveY / mag : tank.moveY;
+    let nx = mag > 1 ? tank.moveX / mag : tank.moveX;
+    let ny = mag > 1 ? tank.moveY / mag : tank.moveY;
+    if (tank.glitchTimer && tank.glitchTimer > 0) {
+      const jitter = Math.sin(this.simTime * 28 + (tank.glitchSeed ?? 0)) * 0.9;
+      const cosG = Math.cos(jitter);
+      const sinG = Math.sin(jitter);
+      const gx = nx * cosG - ny * sinG;
+      const gy = nx * sinG + ny * cosG;
+      nx = gx;
+      ny = gy;
+    }
 
     const accel = moveSpeed * PHYSICS_CONFIG.tankAccelFactor;
     tank.vx += nx * accel * dt;
@@ -1790,7 +2631,7 @@ export class GameEngine {
     const wantsFire = tank.firing || tank.autoFire;
     const stealthPower = cls.powers?.stealth?.enabled ? cls.powers.stealth : null;
     if (stealthPower) {
-      const targetMinOpacity = Math.max(0.02, Math.min(0.95, 1 - stealthPower.transparency));
+      const targetMinOpacity = Math.max(0.005, Math.min(0.95, 1 - stealthPower.transparency));
       const fireBlocks = stealthPower.breakOnFire && wantsFire;
       const isStill = speedMag < 18;
       if (fireBlocks) {
@@ -1835,18 +2676,25 @@ export class GameEngine {
         0,
       ) + (cls.droneCountBonus ?? 0);
 
+    const tankScale = tank.radius / Math.max(1, cls.bodySize);
     for (let i = 0; i < cls.barrels.length; i++) {
       const barrel = cls.barrels[i];
       if (tank.barrelTimers[i] === undefined) tank.barrelTimers[i] = 0;
+      const isTurret = Boolean(barrel.isAutoTurret || barrel.shape === 'auto_turret');
 
-      // Auto-turret tracking
-      if (barrel.isAutoTurret || barrel.shape === 'auto_turret') {
+      // Mini-tank auto-turret tracking from its mounted position
+      if (isTurret) {
+        const mountAngle = tank.angle + barrel.angleOffset;
+        const mCos = Math.cos(mountAngle);
+        const mSin = Math.sin(mountAngle);
+        const tx = tank.x + (mCos * barrel.offsetX - mSin * barrel.offsetY) * tankScale;
+        const ty = tank.y + (mSin * barrel.offsetX + mCos * barrel.offsetY) * tankScale;
         let nearest: { x: number; y: number } | null = null;
         let bestDist = 520;
         for (const other of this.tanks) {
           if (other.id === tank.id || other.hp <= 0 || other.opacity < 0.3) continue;
           if (!this.config.friendlyFire && other.teamId === tank.teamId) continue;
-          const d = Math.hypot(other.x - tank.x, other.y - tank.y);
+          const d = Math.hypot(other.x - tx, other.y - ty);
           if (d < bestDist) {
             bestDist = d;
             nearest = other;
@@ -1854,7 +2702,7 @@ export class GameEngine {
         }
         if (!nearest) {
           for (const s of this.shapes) {
-            const d = Math.hypot(s.x - tank.x, s.y - tank.y);
+            const d = Math.hypot(s.x - tx, s.y - ty);
             if (d < bestDist) {
               bestDist = d;
               nearest = s;
@@ -1862,21 +2710,75 @@ export class GameEngine {
           }
         }
         if (nearest) {
-          tank.autoTurretAngles[i] = Math.atan2(nearest.y - tank.y, nearest.x - tank.x);
+          tank.autoTurretAngles[i] = Math.atan2(nearest.y - ty, nearest.x - tx);
         } else {
           tank.autoTurretAngles[i] = (tank.autoTurretAngles[i] ?? tank.angle) + dt * 1.4;
         }
       }
 
-      const reload = tank.infiniteAmmo ? 0.08 : computeReloadTime(barrel, tank.stats, cls);
+      // Custom mini-tank turret sub-barrels: each barrel reloads and fires independently like a full tank
+      if (isTurret && Array.isArray(barrel.turretBarrels) && barrel.turretBarrels.length > 0) {
+        if (!tank.turretSubTimers) tank.turretSubTimers = {};
+        const turretAngle = tank.autoTurretAngles[i] ?? tank.angle;
+        const mountAngle = tank.angle + barrel.angleOffset;
+        const mCos = Math.cos(mountAngle);
+        const mSin = Math.sin(mountAngle);
+        const tx = tank.x + (mCos * barrel.offsetX - mSin * barrel.offsetY) * tankScale;
+        const ty = tank.y + (mSin * barrel.offsetX + mCos * barrel.offsetY) * tankScale;
+
+        const defaultTurretStats = createDefaultStats();
+        for (let j = 0; j < barrel.turretBarrels.length; j++) {
+          const tb = barrel.turretBarrels[j];
+          const key = `${i}:${j}`;
+          if (tank.turretSubTimers[key] === undefined) tank.turretSubTimers[key] = 0;
+          const tbReload = tank.infiniteAmmo ? 0.08 : computeReloadTime(tb, defaultTurretStats, undefined);
+          tank.turretSubTimers[key] += dt;
+
+          const tbIsDrone =
+            tb.projectileType === 'drone' ||
+            tb.projectileType === 'minion' ||
+            tb.projectileType === 'swarm';
+          const tbManualWants = barrel.disableManualFire || tb.disableManualFire ? false : wantsFire;
+          const tbWantsFire = tbManualWants || barrel.autoFire || tb.autoFire;
+
+          if (!tbWantsFire || (tb.damageMultiplier <= 0 && !tb.isHealing)) {
+            if (tank.turretSubTimers[key] > tbReload) tank.turretSubTimers[key] = tbReload;
+            continue;
+          }
+
+          if (tank.turretSubTimers[key] >= tbReload) {
+            if (tbIsDrone) {
+              const activeDrones = this.countOwnerProjectilesByType(tank.id, ['drone', 'minion', 'swarm']);
+              if (activeDrones >= maxAllowedDrones) {
+                tank.turretSubTimers[key] = tbReload;
+                continue;
+              }
+            }
+            tank.turretSubTimers[key] -= tbReload;
+            this.fireBarrel(tank, cls, tb, i, true, {
+              isTurret: true,
+              originX: tx,
+              originY: ty,
+              turretBaseAngle: turretAngle,
+              turretPowers: barrel.powers,
+            });
+          }
+        }
+        continue;
+      }
+
+      const reload = tank.infiniteAmmo
+        ? 0.08
+        : computeReloadTime(barrel, isTurret ? createDefaultStats() : tank.stats, isTurret ? undefined : cls);
       tank.barrelTimers[i] += dt;
 
       const isDroneSpawner =
         barrel.projectileType === 'drone' ||
         barrel.projectileType === 'minion' ||
         barrel.projectileType === 'swarm';
-      const barrelWantsFire =
-        wantsFire || barrel.autoFire || barrel.isAutoTurret || barrel.shape === 'auto_turret';
+      const manualWantsFire = barrel.disableManualFire ? false : wantsFire;
+      // Auto Fire is strictly opt-in (OFF by default) — turrets fire when barrel.autoFire is ON or player fires manually
+      const barrelWantsFire = manualWantsFire || barrel.autoFire;
 
       if (!barrelWantsFire || (barrel.damageMultiplier <= 0 && !barrel.isHealing)) {
         if (tank.barrelTimers[i] > reload) tank.barrelTimers[i] = reload;
@@ -1914,60 +2816,106 @@ export class GameEngine {
     barrel: BarrelConfig,
     barrelIdx: number,
     isBurstFollowup = false,
+    turretCtx?: {
+      isTurret: true;
+      originX: number;
+      originY: number;
+      turretBaseAngle: number;
+      turretPowers?: TankPowersConfig;
+    },
   ): void {
     if (!isBurstFollowup && barrel.burstCount > 1) {
       tank.barrelBurstLeft[barrelIdx] = barrel.burstCount - 1;
       tank.barrelBurstTimer[barrelIdx] = 0.065;
     }
 
-    const baseAngle =
-      barrel.isAutoTurret || barrel.shape === 'auto_turret'
+    const isTurret = Boolean(turretCtx?.isTurret || barrel.isAutoTurret || barrel.shape === 'auto_turret');
+    const baseAngle = turretCtx
+      ? turretCtx.turretBaseAngle + barrel.angleOffset
+      : isTurret
         ? (tank.autoTurretAngles[barrelIdx] ?? tank.angle)
         : tank.angle + barrel.angleOffset;
 
     const scale = tank.radius / Math.max(1, cls.bodySize);
     const cos = Math.cos(baseAngle);
     const sin = Math.sin(baseAngle);
-    const perpX = -sin;
-    const perpY = cos;
-
-    const muzzleX = tank.x + cos * (barrel.length + barrel.offsetX) * scale + perpX * barrel.offsetY * scale;
-    const muzzleY = tank.y + sin * (barrel.length + barrel.offsetX) * scale + perpY * barrel.offsetY * scale;
+    const mountAngle = tank.angle + barrel.angleOffset;
+    const mountX = turretCtx
+      ? turretCtx.originX
+      : isTurret
+        ? tank.x + (Math.cos(mountAngle) * barrel.offsetX - Math.sin(mountAngle) * barrel.offsetY) * scale
+        : tank.x;
+    const mountY = turretCtx
+      ? turretCtx.originY
+      : isTurret
+        ? tank.y + (Math.sin(mountAngle) * barrel.offsetX + Math.cos(mountAngle) * barrel.offsetY) * scale
+        : tank.y;
 
     const allowInfinite = !this.config.noCheats && Boolean(this.config.infiniteLevels);
+    // Turrets default to Default Tank stats (no inheritance from parent tank upgrades, multipliers, or infinite scaling)
+    const effectiveStats = isTurret ? createDefaultStats() : tank.stats;
+    const effectiveCls = isTurret ? undefined : cls;
     const { speed, damage, penetration, size } = computeBulletStats(
       barrel,
-      tank.stats,
-      cls,
-      tank.level,
-      allowInfinite,
+      effectiveStats,
+      effectiveCls,
+      isTurret ? 1 : tank.level,
+      isTurret ? false : allowInfinite,
     );
 
-    // Pull passive Powers + legacy on_hit abilities into fired projectiles
-    const explodePower = cls.powers?.explodingBullets?.enabled ? cls.powers.explodingBullets : null;
-    const poisonPower = cls.powers?.poisonBullets?.enabled ? cls.powers.poisonBullets : null;
-    const healPower = cls.powers?.healingBullets?.enabled ? cls.powers.healingBullets : null;
+    // Resolve bullet powers:
+    // - Turret sub-barrel: turret-level powers + sub-barrel overrides (never inherits parent tank powers)
+    // - Legacy turret: turret's own powers only (never inherits parent tank powers)
+    // - Regular barrel: tank powers + per-barrel overrides
+    const pwr: TankPowersConfig = turretCtx
+      ? { ...(turretCtx.turretPowers ?? {}), ...(barrel.powers ?? {}) }
+      : isTurret
+        ? { ...(barrel.powers ?? {}) }
+        : { ...(cls.powers ?? {}), ...(barrel.powers ?? {}) };
+    const explodePower = pwr.explodingBullets?.enabled ? pwr.explodingBullets : null;
+    const poisonPower = pwr.poisonBullets?.enabled ? pwr.poisonBullets : null;
+    const healPower = pwr.healingBullets?.enabled ? pwr.healingBullets : null;
+    const freezePower = pwr.freezingBullets?.enabled ? pwr.freezingBullets : null;
+    const chainPower = pwr.chainLightning?.enabled ? pwr.chainLightning : null;
+    const splitPower = pwr.splittingBullets?.enabled ? pwr.splittingBullets : null;
+    const ricochetPower = pwr.ricochetBullets?.enabled ? pwr.ricochetBullets : null;
+    const vampirePower = pwr.vampireBullets?.enabled ? pwr.vampireBullets : null;
+    const gravityPower = pwr.gravityBullets?.enabled ? pwr.gravityBullets : null;
+    const glitchPower = pwr.glitchBullets?.enabled ? pwr.glitchBullets : null;
+    const clusterPower = pwr.clusterBullets?.enabled ? pwr.clusterBullets : null;
+    const delayedPower = pwr.delayedDetonation?.enabled ? pwr.delayedDetonation : null;
+    const boomerangPower = pwr.boomerangBullets?.enabled ? pwr.boomerangBullets : null;
 
-    const poisonAb = cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'poison' && (a.activation === 'on_hit' || a.activation === 'passive'));
-    const homingAb = cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'homing' && (a.activation === 'passive' || a.activation === 'on_hit'));
-    const explodeAb = cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'explosion' && a.activation === 'on_hit');
+    // Turrets do not inherit parent tank legacy abilities by default
+    const poisonAb = !isTurret
+      ? cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'poison' && (a.activation === 'on_hit' || a.activation === 'passive'))
+      : undefined;
+    const homingAb = !isTurret
+      ? cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'homing' && (a.activation === 'passive' || a.activation === 'on_hit'))
+      : undefined;
+    const explodeAb = !isTurret
+      ? cls.abilities?.find((a: TankAbilityConfig) => a.enabled && a.type === 'explosion' && a.activation === 'on_hit')
+      : undefined;
 
     const effectiveHealing = Boolean(barrel.isHealing || healPower);
     let healAmount = 0;
     if (barrel.isHealing) {
-      healAmount = computeHealingAmount(barrel, tank.stats, cls);
+      healAmount = computeHealingAmount(barrel, effectiveStats, effectiveCls);
     } else if (healPower) {
-      const healLv = tank.stats.healingPower ?? 0;
-      const healScale = healPower.scaleWithHealingPower ? (1 + healLv * 0.2) * (cls.healingPowerMultiplier ?? 1) : 1;
+      const healLv = effectiveStats.healingPower ?? 0;
+      const healScale = healPower.scaleWithHealingPower
+        ? (1 + healLv * 0.2) * (effectiveCls?.healingPowerMultiplier ?? 1)
+        : 1;
       healAmount = healPower.healAmount * healScale;
     }
 
-    const effectiveShape = barrel.bulletShape ?? cls.bulletShape;
-    const effectiveColor =
-      barrel.bulletColor ??
-      cls.bulletColor ??
-      (effectiveHealing ? (healPower?.color || '#22c55e') : undefined);
-    const effectiveOutlineColor = barrel.bulletOutlineColor ?? cls.bulletOutlineColor;
+    const effectiveShape = isTurret ? barrel.bulletShape : (barrel.bulletShape ?? cls.bulletShape);
+    const effectiveColor = isTurret
+      ? (barrel.bulletColor ?? (effectiveHealing ? (healPower?.color || '#22c55e') : undefined))
+      : (barrel.bulletColor ??
+          cls.bulletColor ??
+          (effectiveHealing ? (healPower?.color || '#22c55e') : undefined));
+    const effectiveOutlineColor = isTurret ? barrel.bulletOutlineColor : (barrel.bulletOutlineColor ?? cls.bulletOutlineColor);
 
     const effectivePoisonDps = poisonPower?.dps ?? poisonAb?.strength;
     const effectivePoisonDuration = poisonPower?.duration ?? poisonAb?.duration;
@@ -1977,58 +2925,109 @@ export class GameEngine {
     const effectiveExplodeTrigger = explodePower?.triggerOn ?? 'hit';
     const effectiveExplodeFF = Boolean(explodePower?.friendlyFire);
 
+    // Mini-tank turret muzzle layout (custom sub-barrels when passed via turretCtx, or effective 1..4 layout for legacy turrets)
+    const muzzleSpecs: Array<{ angle: number; latOffset: number; fwdOffset: number; len: number }> = [];
+    if (turretCtx) {
+      muzzleSpecs.push({ angle: baseAngle, latOffset: barrel.offsetY, fwdOffset: barrel.offsetX, len: barrel.length });
+    } else if (isTurret) {
+      for (const tb of getEffectiveTurretBarrels(barrel)) {
+        muzzleSpecs.push({
+          angle: baseAngle + tb.angleOffset,
+          latOffset: tb.offsetY,
+          fwdOffset: tb.offsetX,
+          len: tb.length,
+        });
+      }
+    } else {
+      muzzleSpecs.push({ angle: baseAngle, latOffset: barrel.offsetY, fwdOffset: barrel.offsetX, len: barrel.length });
+    }
+
     const count = Math.max(1, barrel.projectileCount);
 
-    for (let k = 0; k < count; k++) {
-      const spreadOffset =
-        count > 1
-          ? ((k / (count - 1)) - 0.5) * Math.max(0.12, barrel.spread) + (Math.random() - 0.5) * 0.04
-          : (Math.random() - 0.5) * barrel.spread;
-      const shotAngle = baseAngle + spreadOffset;
+    for (const muzzle of muzzleSpecs) {
+      const mCos = Math.cos(muzzle.angle);
+      const mSin = Math.sin(muzzle.angle);
+      const mPerpX = -mSin;
+      const mPerpY = mCos;
+      const muzzleX = mountX + mCos * (muzzle.len + muzzle.fwdOffset) * scale + mPerpX * muzzle.latOffset * scale;
+      const muzzleY = mountY + mSin * (muzzle.len + muzzle.fwdOffset) * scale + mPerpY * muzzle.latOffset * scale;
 
-      const finalSpeed = barrel.projectileType === 'trap' ? speed * 1.15 : speed;
-      const finalLife = barrel.projectileType === 'trap' ? Math.max(8, barrel.bulletLifespan) : barrel.bulletLifespan;
-      const finalKb = barrel.recoil * (barrel.bulletKnockback ?? 1);
+      for (let k = 0; k < count; k++) {
+        const spreadOffset =
+          count > 1
+            ? ((k / (count - 1)) - 0.5) * Math.max(0.12, barrel.spread) + (Math.random() - 0.5) * 0.04
+            : (Math.random() - 0.5) * barrel.spread;
+        const shotAngle = muzzle.angle + spreadOffset;
 
-      this.spawnProjectile(
-        tank.id,
-        tank.teamId,
-        tank.teamColor,
-        muzzleX,
-        muzzleY,
-        shotAngle,
-        finalSpeed,
-        size * scale,
-        damage,
-        penetration,
-        finalLife,
-        finalKb,
-        barrel.projectileType,
-        homingAb ? 'homing' : barrel.weaponBehavior,
-        barrelIdx,
-        {
-          shape: effectiveShape,
-          color: effectiveColor,
-          outlineColor: effectiveOutlineColor,
-          trail: barrel.bulletTrail,
-          spin: barrel.bulletSpin,
-          isHealing: effectiveHealing,
-          healAmount,
-          healPierceAllies: healPower?.pierceAllies,
-          healCanDamageEnemies: healPower ? healPower.canStillDamageEnemies !== false : true,
-          poisonDps: effectivePoisonDps,
-          poisonDuration: effectivePoisonDuration,
-          poisonStacks: poisonPower?.stacks,
-          poisonColor: poisonPower?.color,
-          homingRadius: homingAb?.radius,
-          homingTurnRate: homingAb?.strength,
-          explodeRadius: effectiveExplodeRadius,
-          explodeDamage: effectiveExplodeDamage,
-          explodeColor: effectiveExplodeColor,
-          explodeTriggerOn: effectiveExplodeTrigger,
-          explodeFriendlyFire: effectiveExplodeFF,
-        },
-      );
+        const finalSpeed = barrel.projectileType === 'trap' ? speed * 1.15 : speed;
+        const finalLife = barrel.projectileType === 'trap' ? Math.max(8, barrel.bulletLifespan) : barrel.bulletLifespan;
+        const finalKb = barrel.recoil * (barrel.bulletKnockback ?? 1);
+
+        this.spawnProjectile(
+          tank.id,
+          tank.teamId,
+          tank.teamColor,
+          muzzleX,
+          muzzleY,
+          shotAngle,
+          finalSpeed,
+          size * scale,
+          damage,
+          penetration,
+          finalLife,
+          finalKb,
+          barrel.projectileType,
+          homingAb ? 'homing' : barrel.weaponBehavior,
+          barrelIdx,
+          {
+            shape: effectiveShape,
+            color: effectiveColor,
+            outlineColor: effectiveOutlineColor,
+            trail: barrel.bulletTrail,
+            spin: barrel.bulletSpin,
+            shareOpacity: Boolean(cls.powers?.stealth?.enabled && cls.powers.stealth.shareBulletVisibility),
+            opacity: cls.powers?.stealth?.enabled && cls.powers.stealth.shareBulletVisibility ? tank.opacity : undefined,
+            isHealing: effectiveHealing,
+            healAmount,
+            healPierceAllies: healPower?.pierceAllies,
+            healCanDamageEnemies: healPower ? healPower.canStillDamageEnemies !== false : true,
+            poisonDps: effectivePoisonDps,
+            poisonDuration: effectivePoisonDuration,
+            poisonStacks: poisonPower?.stacks,
+            poisonColor: poisonPower?.color,
+            homingRadius: homingAb?.radius,
+            homingTurnRate: homingAb?.strength,
+            explodeRadius: effectiveExplodeRadius,
+            explodeDamage: effectiveExplodeDamage,
+            explodeColor: effectiveExplodeColor,
+            explodeTriggerOn: effectiveExplodeTrigger,
+            explodeFriendlyFire: effectiveExplodeFF,
+            fromTurret: isTurret,
+            freezeSlow: freezePower?.slowAmount,
+            freezeDuration: freezePower?.duration,
+            chainRange: chainPower?.range,
+            chainHops: chainPower?.maxHops,
+            chainDamageRatio: chainPower?.damageRatio,
+            splitCount: splitPower?.count,
+            splitDamageRatio: splitPower?.damageRatio,
+            bounceLeft: ricochetPower?.bounces,
+            vampireRatio: vampirePower?.healRatio,
+            gravityRadius: gravityPower?.radius,
+            gravityStrength: gravityPower?.strength,
+            gravityDuration: gravityPower?.duration,
+            glitchDuration: glitchPower?.duration,
+            clusterCount: clusterPower?.count,
+            clusterDamageRatio: clusterPower?.damageRatio,
+            delayedDelay: delayedPower?.delay,
+            delayedRadius: delayedPower?.radius,
+            delayedDamage: delayedPower?.damage,
+            boomerangReturnAt: boomerangPower ? finalLife * boomerangPower.returnAt : undefined,
+            boomerangOriginX: boomerangPower ? tank.x : undefined,
+            boomerangOriginY: boomerangPower ? tank.y : undefined,
+            boomerangReturning: false,
+          },
+        );
+      }
     }
 
     // Apply gradual recoil to firing tank
@@ -2045,6 +3044,8 @@ export class GameEngine {
 
   private updateShape(shape: ShapeEntity, dt: number): void {
     if (shape.hitFlash > 0) shape.hitFlash = Math.max(0, shape.hitFlash - dt);
+    if (shape.freezeTimer && shape.freezeTimer > 0) shape.freezeTimer = Math.max(0, shape.freezeTimer - dt);
+    if (shape.glitchTimer && shape.glitchTimer > 0) shape.glitchTimer = Math.max(0, shape.glitchTimer - dt);
     if (shape.poisonTimer && shape.poisonTimer > 0) {
       shape.poisonTimer = Math.max(0, shape.poisonTimer - dt);
       shape.hp -= (shape.poisonDps ?? 0) * dt;
@@ -2054,7 +3055,8 @@ export class GameEngine {
         return;
       }
     }
-    shape.angle += shape.angularVel * dt;
+    const shapeFreezeMult = shape.freezeTimer && shape.freezeTimer > 0 ? Math.max(0.25, 1 - (shape.freezeSlow ?? 0.35)) : 1;
+    shape.angle += shape.angularVel * dt * shapeFreezeMult;
     shape.actionTimer = (shape.actionTimer ?? 2) - dt;
 
     const spec = SHAPE_SPECS[shape.kind];
@@ -2148,8 +3150,8 @@ export class GameEngine {
       shape.hp = Math.min(shape.maxHp, shape.hp + shape.maxHp * effectiveRegenRate * dt);
     }
 
-    shape.x += shape.vx * dt;
-    shape.y += shape.vy * dt;
+    shape.x += shape.vx * dt * shapeFreezeMult;
+    shape.y += shape.vy * dt * shapeFreezeMult;
     const shapeDrag = Math.exp(-PHYSICS_CONFIG.shapeDragRate * dt);
     shape.vx *= shapeDrag;
     shape.vy *= shapeDrag;
@@ -2170,6 +3172,8 @@ export class GameEngine {
   private updateBoss(boss: BossEntity, dt: number): void {
     if (boss.hp <= 0) return;
     if (boss.hitFlash > 0) boss.hitFlash = Math.max(0, boss.hitFlash - dt);
+    if (boss.freezeTimer && boss.freezeTimer > 0) boss.freezeTimer = Math.max(0, boss.freezeTimer - dt);
+    if (boss.glitchTimer && boss.glitchTimer > 0) boss.glitchTimer = Math.max(0, boss.glitchTimer - dt);
     if (boss.poisonTimer && boss.poisonTimer > 0) {
       boss.poisonTimer = Math.max(0, boss.poisonTimer - dt);
       boss.hp -= (boss.poisonDps ?? 0) * dt;
@@ -2401,6 +3405,9 @@ export class GameEngine {
       if (p.hitFlash > 0) p.hitFlash = Math.max(0, p.hitFlash - dt);
 
       const owner = ownerMap.get(p.ownerId);
+      if (p.shareOpacity && owner) {
+        p.opacity = owner.opacity;
+      }
 
       // Special projectile physics
       if (p.type === 'trap') {
@@ -2569,18 +3576,64 @@ export class GameEngine {
         p.angle += p.spin * dt;
       }
 
+      // 10. Boomerang Bullets passive effect (curve outward, then return toward shooter)
+      if (p.boomerangReturnAt !== undefined && p.age >= p.boomerangReturnAt) {
+        p.boomerangReturning = true;
+        const tx = owner && owner.hp > 0 ? owner.x : (p.boomerangOriginX ?? p.x);
+        const ty = owner && owner.hp > 0 ? owner.y : (p.boomerangOriginY ?? p.y);
+        const backAng = Math.atan2(ty - p.y, tx - p.x);
+        p.vx += Math.cos(backAng) * p.speed * 4.2 * dt;
+        p.vy += Math.sin(backAng) * p.speed * 4.2 * dt;
+        const mag = Math.hypot(p.vx, p.vy);
+        if (mag > p.speed * 1.15) {
+          p.vx = (p.vx / mag) * p.speed * 1.15;
+          p.vy = (p.vy / mag) * p.speed * 1.15;
+        }
+        p.angle = Math.atan2(p.vy, p.vx);
+      }
+
       p.x += p.vx * dt;
       p.y += p.vy * dt;
 
+      // 4. Ricochet Bullets off arena walls
       if (p.x < 0 || p.x > this.config.width || p.y < 0 || p.y > this.config.height) {
         if (p.type === 'drone' || p.type === 'minion') {
           clampToArena(p, this.config.width, this.config.height, 0.5);
+        } else if (p.bounceLeft && p.bounceLeft > 0) {
+          if (p.x < 0) { p.x = 0; p.vx = Math.abs(p.vx); }
+          if (p.x > this.config.width) { p.x = this.config.width; p.vx = -Math.abs(p.vx); }
+          if (p.y < 0) { p.y = 0; p.vy = Math.abs(p.vy); }
+          if (p.y > this.config.height) { p.y = this.config.height; p.vy = -Math.abs(p.vy); }
+          p.angle = Math.atan2(p.vy, p.vx);
+          p.bounceLeft--;
+          this.spawnAreaEffect('ricochet_spark', p.x, p.y, 18, '#fbbf24', 0.18, 0.9);
         } else {
           p.active = false;
         }
       }
       if (p.active) {
-        this.enforceTeamZonesOnProjectile(p);
+        // Check ricochet off enemy Team Zone borders before removing
+        if (p.bounceLeft && p.bounceLeft > 0 && p.type !== 'drone' && p.type !== 'minion' && p.type !== 'swarm') {
+          const zones = this.getTeamZones();
+          for (const z of zones) {
+            if (p.teamId === z.teamId || p.teamColor === z.teamColor) continue;
+            const overlaps =
+              p.x + p.radius > z.x && p.x - p.radius < z.x + z.width &&
+              p.y + p.radius > z.y && p.y - p.radius < z.y + z.height;
+            if (overlaps) {
+              const prevX = p.prevX ?? p.x;
+              if (prevX <= z.x || prevX >= z.x + z.width) p.vx = -p.vx;
+              else p.vy = -p.vy;
+              p.angle = Math.atan2(p.vy, p.vx);
+              p.bounceLeft--;
+              this.spawnAreaEffect('ricochet_spark', p.x, p.y, 18, '#fbbf24', 0.18, 0.9);
+              this.pushOutOfRect(p, z);
+              break;
+            }
+          }
+        } else {
+          this.enforceTeamZonesOnProjectile(p);
+        }
       }
     }
   }
@@ -2642,18 +3695,12 @@ export class GameEngine {
         const res = resolveMutualDamage(a.hp, dmgA, b.hp, dmgB, dt * 5);
 
         if (!this.isTankProtected(a)) {
-          a.hp -= res.aDamageTaken;
+          this.applyTankDamage(a, res.aDamageTaken, b.id, b.name, b.isBot ? 'bot' : 'player');
           a.hitFlash = 0.08;
-          a.lastDamagedById = b.id;
-          a.lastDamagedByName = b.name;
-          a.lastDamagedByType = b.isBot ? 'bot' : 'player';
         }
         if (!this.isTankProtected(b)) {
-          b.hp -= res.bDamageTaken;
+          this.applyTankDamage(b, res.bDamageTaken, a.id, a.name, a.isBot ? 'bot' : 'player');
           b.hitFlash = 0.08;
-          b.lastDamagedById = a.id;
-          b.lastDamagedByName = a.name;
-          b.lastDamagedByType = a.isBot ? 'bot' : 'player';
         }
         if (!a.godMode) {
           a.kbVx = (a.kbVx ?? 0) - col.nx * PHYSICS_CONFIG.tankBodyPushForce * dt * 8;
@@ -2688,11 +3735,8 @@ export class GameEngine {
 
         const res = resolveMutualDamage(tank.hp, bodyDmg, shape.hp, shape.damage, dt * 6);
         if (!this.isTankProtected(tank)) {
-          tank.hp -= res.aDamageTaken;
+          this.applyTankDamage(tank, res.aDamageTaken, shape.id, shape.customName || SHAPE_SPECS[shape.kind].name, 'shape');
           tank.hitFlash = 0.06;
-          tank.lastDamagedById = shape.id;
-          tank.lastDamagedByName = shape.customName || SHAPE_SPECS[shape.kind].name;
-          tank.lastDamagedByType = 'shape';
         }
         shape.hp -= res.bDamageTaken;
         shape.hitFlash = 0.08;
@@ -2715,6 +3759,15 @@ export class GameEngine {
           if (p.type === 'drone' || p.type === 'minion') {
             p.x -= col.nx * col.overlap;
             p.y -= col.ny * col.overlap;
+          } else if (p.bounceLeft && p.bounceLeft > 0) {
+            p.x -= col.nx * col.overlap;
+            p.y -= col.ny * col.overlap;
+            const dot = p.vx * col.nx + p.vy * col.ny;
+            p.vx -= 2 * dot * col.nx;
+            p.vy -= 2 * dot * col.ny;
+            p.angle = Math.atan2(p.vy, p.vx);
+            p.bounceLeft--;
+            this.spawnAreaEffect('ricochet_spark', p.x, p.y, 18, '#fbbf24', 0.18, 0.9);
           } else {
             if (
               p.explodeRadius &&
@@ -2815,6 +3868,19 @@ export class GameEngine {
           );
         }
 
+        this.applyProjectileHitEffects(
+          p,
+          p.x,
+          p.y,
+          'shape',
+          shape.id,
+          p.damage,
+          tankById.get(p.ownerId),
+          undefined,
+          shape,
+          undefined,
+        );
+
         p.hp -= shape.damage * 0.7;
         if (p.hp <= 0) p.active = false;
 
@@ -2856,29 +3922,30 @@ export class GameEngine {
         const owner = tankById.get(p.ownerId);
 
         if (!this.isTankProtected(target)) {
-          target.hp -= p.damage;
+          const sourceShape = p.ownerId.startsWith('shape:')
+            ? this.shapes.find((s) => s.id === p.ownerId.slice(6))
+            : undefined;
+          const srcId = sourceShape ? sourceShape.id : p.ownerId;
+          const srcName = sourceShape
+            ? (sourceShape.customName || SHAPE_SPECS[sourceShape.kind].name)
+            : (owner ? owner.name : shapeOrBossName(p.ownerId));
+          const srcType: 'bot' | 'player' | 'boss' | 'shape' | 'hazard' = sourceShape
+            ? 'shape'
+            : owner
+            ? (owner.isBot ? 'bot' : 'player')
+            : p.ownerId.startsWith('boss_')
+            ? 'boss'
+            : 'hazard';
+          this.applyTankDamage(target, p.damage, srcId, srcName, srcType);
           target.hitFlash = 0.09;
-          target.opacity = Math.min(1, target.opacity + 0.5);
+          const targetStealth = getTankClass(target.classId, this.customTanks, target.customConfig).powers?.stealth;
+          if (!(targetStealth?.enabled && targetStealth.ignoreBulletHits)) {
+            target.opacity = Math.min(1, target.opacity + 0.5);
+          }
           // Smooth, gradual knockback accumulation
           const kbMag = p.knockback * PHYSICS_CONFIG.knockbackImpulseScale + PHYSICS_CONFIG.knockbackBaseImpulse;
           target.kbVx = (target.kbVx ?? 0) + col.nx * kbMag;
           target.kbVy = (target.kbVy ?? 0) + col.ny * kbMag;
-          const sourceShape = p.ownerId.startsWith('shape:')
-            ? this.shapes.find((s) => s.id === p.ownerId.slice(6))
-            : undefined;
-          if (sourceShape) {
-            target.lastDamagedById = sourceShape.id;
-            target.lastDamagedByName = sourceShape.customName || SHAPE_SPECS[sourceShape.kind].name;
-            target.lastDamagedByType = 'shape';
-          } else {
-            target.lastDamagedById = p.ownerId;
-            target.lastDamagedByName = owner ? owner.name : shapeOrBossName(p.ownerId);
-            target.lastDamagedByType = owner
-              ? (owner.isBot ? 'bot' : 'player')
-              : p.ownerId.startsWith('boss_')
-              ? 'boss'
-              : 'hazard';
-          }
 
           if (p.poisonDps && p.poisonDuration) {
             target.poisonTimer = Math.max(target.poisonTimer ?? 0, p.poisonDuration);
@@ -2905,6 +3972,19 @@ export class GameEngine {
             Boolean(p.explodeFriendlyFire),
           );
         }
+
+        this.applyProjectileHitEffects(
+          p,
+          p.x,
+          p.y,
+          'tank',
+          target.id,
+          p.damage,
+          owner,
+          target,
+          undefined,
+          undefined,
+        );
 
         const cls = getTankClass(target.classId, this.customTanks, target.customConfig);
         p.hp -= computeBodyDamage(target.stats, cls, target.level, allowInfiniteDmg) * 0.55;
@@ -2948,6 +4028,18 @@ export class GameEngine {
               Boolean(p.explodeFriendlyFire),
             );
           }
+          this.applyProjectileHitEffects(
+            p,
+            p.x,
+            p.y,
+            'boss',
+            boss.id,
+            p.damage,
+            tankById.get(p.ownerId),
+            undefined,
+            undefined,
+            boss,
+          );
           p.hp -= boss.damage * 0.8;
           if (p.hp <= 0) p.active = false;
           if (boss.hp <= 0) {
@@ -2969,11 +4061,8 @@ export class GameEngine {
         tank.x += col.nx * col.overlap;
         tank.y += col.ny * col.overlap;
         if (!this.isTankProtected(tank)) {
-          tank.hp -= boss.damage * dt * 2.5;
+          this.applyTankDamage(tank, boss.damage * dt * 2.5, boss.id, boss.name, 'boss');
           tank.hitFlash = 0.08;
-          tank.lastDamagedById = boss.id;
-          tank.lastDamagedByName = boss.name;
-          tank.lastDamagedByType = 'boss';
         }
       }
     }
@@ -3101,7 +4190,7 @@ export class GameEngine {
 
       dead.deaths++;
 
-      // Trigger on_death explosion ability if configured on custom tank
+      // Trigger on_death explosion ability OR passive Death Explosion power
       const deadCls = getTankClass(dead.classId, this.customTanks, dead.customConfig);
       if (deadCls.abilities) {
         for (const ab of deadCls.abilities) {
@@ -3109,6 +4198,11 @@ export class GameEngine {
             this.triggerExplosion(dead.x, dead.y, ab.radius, ab.strength, dead, ab.color ?? '#3b82f6');
           }
         }
+      }
+      if (deadCls.powers?.deathExplosion?.enabled) {
+        const de = deadCls.powers.deathExplosion;
+        this.spawnAreaEffect('death_shockwave', dead.x, dead.y, de.radius, '#f97316', 0.65, 0.72);
+        this.triggerExplosion(dead.x, dead.y, de.radius, de.damage, dead, '#f97316');
       }
 
       const killer = dead.lastDamagedById ? this.tanks.find((t) => t.id === dead.lastDamagedById) : undefined;
@@ -3285,6 +4379,15 @@ export class GameEngine {
       invincibleTimer: number;
       healFlash?: number;
       poisonTimer?: number;
+      freezeTimer?: number;
+      glitchTimer?: number;
+      shieldHp?: number;
+      maxShieldHp?: number;
+      shieldFlash?: number;
+      shardAngle?: number;
+      interceptorAngle?: number;
+      interceptorCooldowns?: number[];
+      autoTurretAngles?: number[];
       activeAuraRadius?: number;
       activeAuraColor?: string;
     }>;
@@ -3311,6 +4414,8 @@ export class GameEngine {
       level?: number;
       hitFlash: number;
       poisonTimer?: number;
+      freezeTimer?: number;
+      glitchTimer?: number;
     }>;
     bosses: Array<{
       id: string;
@@ -3326,6 +4431,8 @@ export class GameEngine {
       telegraphTimer: number;
       hitFlash: number;
       poisonTimer?: number;
+      freezeTimer?: number;
+      glitchTimer?: number;
       turretAngles: number[];
     }>;
     projectiles: Array<{
@@ -3337,12 +4444,19 @@ export class GameEngine {
       color?: string;
       outlineColor?: string;
       isHealing?: boolean;
+      fxFlags?: number;
+      opacity?: number;
       x: number;
       y: number;
       angle: number;
       radius: number;
     }>;
     areaEffects: AreaEffect[];
+    mines: MineEntity[];
+    decoys: DecoyEntity[];
+    repairDrones: RepairDroneEntity[];
+    gravityWells: GravityWellEntity[];
+    delayedCharges: DelayedChargeEntity[];
     teamZones: TeamZone[];
     teamKills: Record<string, number>;
     killFeed: KillFeedItem[];
@@ -3382,6 +4496,15 @@ export class GameEngine {
         invincibleTimer: t.invincibleTimer,
         healFlash: t.healFlash ? Math.round(t.healFlash * 100) / 100 : undefined,
         poisonTimer: t.poisonTimer ? Math.round(t.poisonTimer * 10) / 10 : undefined,
+        freezeTimer: t.freezeTimer ? Math.round(t.freezeTimer * 10) / 10 : undefined,
+        glitchTimer: t.glitchTimer ? Math.round(t.glitchTimer * 10) / 10 : undefined,
+        shieldHp: t.shieldHp ? Math.round(t.shieldHp) : undefined,
+        maxShieldHp: t.maxShieldHp ? Math.round(t.maxShieldHp) : undefined,
+        shieldFlash: t.shieldFlash ? Math.round(t.shieldFlash * 100) / 100 : undefined,
+        shardAngle: t.shardAngle !== undefined ? Math.round(t.shardAngle * 100) / 100 : undefined,
+        interceptorAngle: t.interceptorAngle !== undefined ? Math.round(t.interceptorAngle * 100) / 100 : undefined,
+        interceptorCooldowns: t.interceptorCooldowns ? t.interceptorCooldowns.map((c) => Math.round(c * 10) / 10) : undefined,
+        autoTurretAngles: t.autoTurretAngles ? t.autoTurretAngles.map((a) => Math.round(a * 100) / 100) : undefined,
         activeAuraRadius: t.activeAuraRadius,
         activeAuraColor: t.activeAuraColor,
       })),
@@ -3409,6 +4532,8 @@ export class GameEngine {
         level: s.level && s.level > 1 ? s.level : undefined,
         hitFlash: s.hitFlash,
         poisonTimer: s.poisonTimer ? Math.round(s.poisonTimer * 10) / 10 : undefined,
+        freezeTimer: s.freezeTimer ? Math.round(s.freezeTimer * 10) / 10 : undefined,
+        glitchTimer: s.glitchTimer ? Math.round(s.glitchTimer * 10) / 10 : undefined,
       })),
       bosses: this.bosses.map((b) => ({
         id: b.id,
@@ -3424,31 +4549,55 @@ export class GameEngine {
         telegraphTimer: b.telegraphTimer,
         hitFlash: b.hitFlash,
         poisonTimer: b.poisonTimer ? Math.round(b.poisonTimer * 10) / 10 : undefined,
+        freezeTimer: b.freezeTimer ? Math.round(b.freezeTimer * 10) / 10 : undefined,
+        glitchTimer: b.glitchTimer ? Math.round(b.glitchTimer * 10) / 10 : undefined,
         turretAngles: b.turretAngles,
       })),
       projectiles: this.projectiles
         .filter((p) => p.active)
         .slice(0, 320)
-        .map((p) => ({
-          id: p.id,
-          ownerId: p.ownerId,
-          teamColor: p.teamColor,
-          type: p.type,
-          shape: p.shape,
-          color: p.color,
-          outlineColor: p.outlineColor,
-          isHealing: p.isHealing || undefined,
-          x: Math.round(p.x),
-          y: Math.round(p.y),
-          angle: Math.round(p.angle * 100) / 100,
-          radius: Math.round(p.radius * 10) / 10,
-        })),
+        .map((p) => {
+          let fxFlags = 0;
+          if (p.freezeDuration) fxFlags |= 1;
+          if (p.chainHops) fxFlags |= 2;
+          if (p.splitCount) fxFlags |= 4;
+          if (p.bounceLeft) fxFlags |= 8;
+          if (p.vampireRatio) fxFlags |= 16;
+          if (p.gravityRadius) fxFlags |= 32;
+          if (p.glitchDuration) fxFlags |= 64;
+          if (p.clusterCount) fxFlags |= 128;
+          if (p.delayedDelay) fxFlags |= 256;
+          if (p.boomerangReturnAt !== undefined) fxFlags |= 512;
+          return {
+            id: p.id,
+            ownerId: p.ownerId,
+            teamColor: p.teamColor,
+            type: p.type,
+            shape: p.shape,
+            color: p.color,
+            outlineColor: p.outlineColor,
+            isHealing: p.isHealing || undefined,
+            fxFlags: fxFlags || undefined,
+            opacity: p.opacity !== undefined && p.opacity < 0.999 ? Math.round(p.opacity * 1000) / 1000 : undefined,
+            x: Math.round(p.x),
+            y: Math.round(p.y),
+            angle: Math.round(p.angle * 100) / 100,
+            radius: Math.round(p.radius * 10) / 10,
+          };
+        }),
       areaEffects: this.areaEffects.map((fx) => ({
         ...fx,
         x: Math.round(fx.x),
         y: Math.round(fx.y),
+        tx: fx.tx !== undefined ? Math.round(fx.tx) : undefined,
+        ty: fx.ty !== undefined ? Math.round(fx.ty) : undefined,
         radius: Math.round(fx.radius),
       })),
+      mines: this.mines.map((m) => ({ ...m, x: Math.round(m.x), y: Math.round(m.y) })),
+      decoys: this.decoys.map((d) => ({ ...d, x: Math.round(d.x), y: Math.round(d.y), angle: Math.round(d.angle * 100) / 100 })),
+      repairDrones: this.repairDrones.map((r) => ({ ...r, x: Math.round(r.x), y: Math.round(r.y), angle: Math.round(r.angle * 100) / 100 })),
+      gravityWells: this.gravityWells.map((g) => ({ ...g, x: Math.round(g.x), y: Math.round(g.y) })),
+      delayedCharges: this.delayedCharges.map((c) => ({ ...c, x: Math.round(c.x), y: Math.round(c.y) })),
       teamZones: this.getTeamZones(),
       teamKills: Object.fromEntries(this.teamKills.entries()),
       killFeed: this.killFeed,

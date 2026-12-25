@@ -14,7 +14,7 @@ import type {
   UiPreferences,
 } from '../types/game.ts';
 
-export const GAME_VERSION = '1.0';
+export const GAME_VERSION = '1.1';
 
 /**
  * Internal tunable physics constants.
@@ -836,6 +836,8 @@ export const DEFAULT_POWERS: Required<TankPowersConfig> = {
     allowMoveWhileStealthed: true,
     moveGraceDuration: 2.5,
     breakOnFire: true,
+    ignoreBulletHits: false,
+    shareBulletVisibility: false,
   },
   healingBullets: {
     enabled: false,
@@ -844,6 +846,115 @@ export const DEFAULT_POWERS: Required<TankPowersConfig> = {
     color: '#22c55e',
     pierceAllies: false,
     canStillDamageEnemies: true,
+  },
+  // 10 New Projectile Modifications (v1.1)
+  freezingBullets: {
+    enabled: false,
+    slowAmount: 0.42,
+    duration: 2.2,
+  },
+  chainLightning: {
+    enabled: false,
+    range: 190,
+    maxHops: 3,
+    damageRatio: 0.65,
+  },
+  splittingBullets: {
+    enabled: false,
+    count: 3,
+    damageRatio: 0.45,
+  },
+  ricochetBullets: {
+    enabled: false,
+    bounces: 3,
+  },
+  vampireBullets: {
+    enabled: false,
+    healRatio: 0.28,
+  },
+  gravityBullets: {
+    enabled: false,
+    radius: 150,
+    strength: 290,
+    duration: 1.6,
+  },
+  glitchBullets: {
+    enabled: false,
+    duration: 1.5,
+  },
+  clusterBullets: {
+    enabled: false,
+    count: 6,
+    damageRatio: 0.32,
+  },
+  delayedDetonation: {
+    enabled: false,
+    delay: 1.1,
+    radius: 115,
+    damage: 65,
+  },
+  boomerangBullets: {
+    enabled: false,
+    returnAt: 0.42,
+  },
+  // 10 New Tank & Support Modifications (v1.1)
+  damageAura: {
+    enabled: false,
+    radius: 155,
+    dps: 30,
+  },
+  droneHealingAura: {
+    enabled: false,
+    radius: 185,
+    healPerSec: 36,
+  },
+  shieldGenerator: {
+    enabled: false,
+    radius: 210,
+    shieldAmount: 90,
+    regenPerSec: 18,
+  },
+  deathExplosion: {
+    enabled: false,
+    radius: 210,
+    damage: 110,
+  },
+  teleportation: {
+    enabled: false,
+    cooldown: 7,
+    distance: 200,
+  },
+  decoyGenerator: {
+    enabled: false,
+    cooldown: 9,
+    duration: 5.5,
+    maxDecoys: 2,
+  },
+  repairDrones: {
+    enabled: false,
+    maxDrones: 2,
+    healPerSec: 26,
+    range: 340,
+  },
+  mineLayer: {
+    enabled: false,
+    interval: 3.4,
+    maxMines: 5,
+    triggerRadius: 56,
+    explosionRadius: 115,
+    damage: 70,
+  },
+  orbitingShards: {
+    enabled: false,
+    count: 4,
+    radius: 64,
+    damage: 30,
+  },
+  projectileInterceptors: {
+    enabled: false,
+    count: 3,
+    radius: 58,
+    rechargeTime: 2.8,
   },
 };
 
